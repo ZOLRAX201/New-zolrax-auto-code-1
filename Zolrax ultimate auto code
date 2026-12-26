@@ -1,0 +1,3999 @@
+local cloneref = cloneref or function(o) return o end
+local Players = cloneref(game:GetService("Players"))
+local ReplicatedStorage = cloneref(game:GetService("ReplicatedStorage"))
+local RunService = cloneref(game:GetService("RunService"))
+local UserInputService = cloneref(game:GetService("UserInputService"))
+local HttpService = cloneref(game:GetService("HttpService"))
+local TweenService = cloneref(game:GetService("TweenService"))
+local Workspace = cloneref(game:GetService("Workspace"))
+local Stats = cloneref(game:GetService("Stats"))
+local ProximityPromptService = cloneref(game:GetService("ProximityPromptService"))
+local CoreGui = cloneref(game:GetService("CoreGui"))
+
+local player = Players.LocalPlayer
+if not player then
+	local t0 = os.clock()
+	while not Players.LocalPlayer and (os.clock() - t0) < 10 do
+		task.wait(0.1)
+	end
+	player = Players.LocalPlayer
+end
+local playerGui = player and (player:FindFirstChildOfClass("PlayerGui") or player:WaitForChild("PlayerGui", 10))
+if not player or not playerGui then
+	warn("[ZOLRAX CODE] LocalPlayer or PlayerGui missing.")
+	return
+end
+
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(env.StopZolraxAutoCode) == "function" then
+	pcall(env.StopZolraxAutoCode)
+end
+if type(env.StopAura) == "function" then
+	pcall(env.StopAura)
+end
+
+local activeConnections = {}
+local activeLoops = {}
+local cleanedUp = false
+
+local function safeGetCoreGui()
+	if not CoreGui then return nil end
+	local ok, children = pcall(function() return CoreGui:GetChildren() end)
+	if ok and type(children) == "table" then
+		return CoreGui
+	end
+	return nil
+end
+
+local function trackConn(conn)
+	if conn then
+		activeConnections[#activeConnections + 1] = conn
+	end
+	return conn
+end
+
+local function trackLoop(th)
+	if th then
+		activeLoops[#activeLoops + 1] = th
+	end
+	return th
+end
+
+local netStats
+pcall(function()
+	netStats = Stats and Stats.Network and Stats.Network.ServerStatsItem and Stats.Network.ServerStatsItem["Data Ping"]
+end)
+local pingSystem = { lastPing = 0, averagePing = 0 }
+
+local function calculatePing()
+	local ok, val = pcall(function()
+		return netStats and netStats:GetValue()
+	end)
+	if ok and val then
+		pingSystem.lastPing = math.max(1, math.floor(val))
+	else
+		pingSystem.lastPing = pingSystem.averagePing or 0
+	end
+	return pingSystem.lastPing
+end
+
+local function updateAveragePing()
+	calculatePing()
+	if pingSystem.averagePing == 0 then
+		pingSystem.averagePing = pingSystem.lastPing
+	else
+		pingSystem.averagePing = (pingSystem.averagePing * 0.6) + (pingSystem.lastPing * 0.4)
+	end
+	return math.floor(pingSystem.averagePing)
+end
+
+local function __zolraxStart()
+	cleanedUp = false
+
+	local savedConfig = {
+		codeSniper = true,
+		autoSubmit = true,
+		submitAfter = 3,
+		retypeInvalid = false,
+		riddleSolver = false,
+		adminAnchor = false,
+		adminInstantBuy = false,
+		adminAutoBuy = false,
+		helperAutoGift = false,
+		helperMoveToGift = false,
+		uiScale = 1.0,
+		FPSBoost = false,
+		AntiLag = false,
+		RemoveAnimation = false,
+		Unwalk = false,
+		autoSnipe = false,
+		customColorHex = "#A855F7",
+	}
+
+	local configFileName = "ZolraxAutoCode_Config.json"
+	local canWriteFile = (typeof(writefile) == "function")
+	local canReadFile = (typeof(readfile) == "function")
+	local canIsFile = (typeof(isfile) == "function")
+
+	local function loadConfig()
+		if not canReadFile then return end
+		local exists = false
+		if canIsFile then
+			local okEx, ex = pcall(isfile, configFileName)
+			exists = (okEx and ex == true)
+		else
+			exists = true
+		end
+		if not exists then return end
+		local okRead, raw = pcall(readfile, configFileName)
+		if not okRead or type(raw) ~= "string" or raw == "" then return end
+		local okDec, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
+		if okDec and type(decoded) == "table" then
+			for k, v in pairs(decoded) do
+				if savedConfig[k] ~= nil and type(v) == type(savedConfig[k]) then
+					savedConfig[k] = v
+				end
+			end
+		end
+	end
+
+	local function saveConfig()
+		if not canWriteFile then return end
+		local okEnc, encoded = pcall(HttpService.JSONEncode, HttpService, savedConfig)
+		if okEnc and type(encoded) == "string" then
+			pcall(writefile, configFileName, encoded)
+		end
+	end
+
+	loadConfig()
+
+	local _enabled = savedConfig.codeSniper
+	local _autoSnipeEnabled = savedConfig.autoSnipe or false
+
+	local extractCodeAfterTrigger
+	do
+		local patterns = {
+			leads = {
+				"use", "using", "redeem", "type", "enter", "claim",
+				"with", "grab", "got", "here is", "heres", "here's",
+				"there is", "theres", "there's",
+			},
+			articles = {
+				"", "the%s+", "a%s+", "an%s+", "this%s+", "your%s+", "new%s+",
+			},
+			patterns = {
+				"code%s+is", "codes?%s+are", "code%s+for", "code%s+to%s+use",
+				"code%s*[:%-]", "new%s+code", "free%s+code", "secret%s+code",
+				"working%s+code", "another%s+code",
+			},
+			names = { "sammy" },
+		}
+		for _, lead in ipairs(patterns.leads) do
+			local esc = lead:gsub("%s+", "%%s+")
+			for _, article in ipairs(patterns.articles) do
+				patterns.patterns[#patterns.patterns + 1] = esc .. "%s+" .. article .. "code"
+			end
+		end
+		local function firstCodeWordTail(s)
+			for pos, word in s:gmatch("()([%w_]+)") do
+				if #word >= 4 and word:match("%a") and (word:match("%u") or word:match("%d")) then
+					return s:sub(pos)
+				end
+			end
+		end
+		extractCodeAfterTrigger = function(raw)
+			local lower = raw:lower()
+			local bestEnd, bestFlag
+			local function scan(pat, plain, flag)
+				local i = 1
+				while true do
+					local ok, s, e = pcall(string.find, lower, pat, i, plain)
+					if not ok or not s then break end
+					if not bestEnd or e > bestEnd then
+						bestEnd = e
+						bestFlag = flag
+					end
+					i = e + 1
+				end
+			end
+			for _, pat in ipairs(patterns.patterns) do scan(pat, false, false) end
+			if lower:find("code") then
+				for _, name in ipairs(patterns.names) do scan(name:lower(), true, true) end
+			end
+			if not bestEnd then return nil end
+			local tail = raw:sub(bestEnd + 1)
+			local code = firstCodeWordTail(tail)
+			if bestFlag then return code end
+			return code or ""
+		end
+	end
+
+	local _seen = {}
+	local _autoAccept = savedConfig.autoSubmit
+	local _submitAfter = savedConfig.submitAfter
+	local _capturedParts = {}
+	local _writingToBox = false
+	local _detectTime = 0
+	local _lastSubmittedParts = {}
+	local _retypeInvalid = savedConfig.retypeInvalid
+	local _riddleSolver = savedConfig.riddleSolver
+	local _pendingRejectedText = nil
+	local _pendingRejectedBox = nil
+	local _pendingRejectedUntil = 0
+	local _pendingRejectedToken = 0
+	local ACE_CASE_MODE = "EXACT"
+
+	local setStatus, flashCode, appendToBox, setConsole, scrollConsoleToBottom, resetSessionData
+	local rememberPendingSubmission, clearPendingSubmission, handleRedemptionFeedback
+	local clearAceCapture
+	local _lastStatusMsg = nil
+	local _lastDetectedCode = ""
+	local lastDispatchTime = 0
+
+	local Net = ReplicatedStorage:FindFirstChild("Packages") and ReplicatedStorage.Packages:FindFirstChild("Net")
+	local getupvalues = (debug and debug.getupvalues) or getupvalues
+	local getconns = getconnections or (debug and debug.getconnections)
+	local setupv = (debug and debug.setupvalue) or setupvalue
+
+	local function trim(s)
+		return (tostring(s or "")):gsub("^%s+", ""):gsub("%s+$", "")
+	end
+
+	local function stripRich(s)
+		if type(s) ~= "string" then return tostring(s or "") end
+		return (s:gsub("<[^>]->", ""))
+	end
+
+	local NAMED_COLOR_CODES = {
+		violet = "#A855F7", purple = "#A855F7", mauve = "#9333EA",
+		cyan = "#06B6D4", aqua = "#00FFFF", teal = "#14B8A6", turquoise = "#2DD4BF",
+		rose = "#EC4899", pink = "#F472B6", magenta = "#D946EF", fuchsia = "#E879F9",
+		vert = "#22C55E", green = "#22C55E", lime = "#84CC16", emerald = "#10B981",
+		or = "#F59E0B", gold = "#FBBF24", orange = "#F97316", amber = "#F59E0B",
+		rouge = "#EF4444", red = "#EF4444", crimson = "#DC2626",
+		bleu = "#3B82F6", blue = "#3B82F6", navy = "#1D4ED8",
+		blanc = "#F8FAFC", white = "#F8FAFC", noir = "#09090B", black = "#09090B",
+		gris = "#94A3B8", gray = "#94A3B8", grey = "#94A3B8",
+		jaune = "#EAB308", yellow = "#EAB308",
+	}
+
+	local function parseColorInput(rawStr)
+		local s = trim(rawStr)
+		if s == "" then return nil end
+		local hex = s:match("^#?([0-9A-Fa-f]{6})$")
+		if hex then
+			local r = tonumber(hex:sub(1, 2), 16) or 168
+			local g = tonumber(hex:sub(3, 4), 16) or 85
+			local b = tonumber(hex:sub(5, 6), 16) or 247
+			return Color3.fromRGB(r, g, b), "#" .. hex:upper()
+		end
+		local hex3 = s:match("^#?([0-9A-Fa-f]{3})$")
+		if hex3 then
+			local h6 = hex3:sub(1, 1):rep(2) .. hex3:sub(2, 2):rep(2) .. hex3:sub(3, 3):rep(2)
+			local r = tonumber(h6:sub(1, 2), 16) or 168
+			local g = tonumber(h6:sub(3, 4), 16) or 85
+			local b = tonumber(h6:sub(5, 6), 16) or 247
+			return Color3.fromRGB(r, g, b), "#" .. h6:upper()
+		end
+		local rStr, gStr, bStr = s:match("^%s*(%d+)%s*[,;/%s]+%s*(%d+)%s*[,;/%s]+%s*(%d+)%s*$")
+		if rStr and gStr and bStr then
+			local r = math.clamp(tonumber(rStr) or 0, 0, 255)
+			local g = math.clamp(tonumber(gStr) or 0, 0, 255)
+			local b = math.clamp(tonumber(bStr) or 0, 0, 255)
+			return Color3.fromRGB(r, g, b), string.format("#%02X%02X%02X", r, g, b)
+		end
+		local namedHex = NAMED_COLOR_CODES[s:lower()]
+		if namedHex then
+			local h = namedHex:sub(2)
+			local r = tonumber(h:sub(1, 2), 16) or 168
+			local g = tonumber(h:sub(3, 4), 16) or 85
+			local b = tonumber(h:sub(5, 6), 16) or 247
+			return Color3.fromRGB(r, g, b), namedHex:upper()
+		end
+		return nil
+	end
+
+	local function colorToRgbStr(c)
+		local r = math.clamp(math.floor(c.R * 255 + 0.5), 0, 255)
+		local g = math.clamp(math.floor(c.G * 255 + 0.5), 0, 255)
+		local b = math.clamp(math.floor(c.B * 255 + 0.5), 0, 255)
+		return string.format("rgb(%d,%d,%d)", r, g, b)
+	end
+
+	local initialAccent, initialHex = parseColorInput(savedConfig.customColorHex)
+	if not initialAccent then
+		initialAccent = Color3.fromRGB(168, 85, 247)
+		initialHex = "#A855F7"
+	end
+	savedConfig.customColorHex = initialHex
+
+	local COLORS = {
+		Window = Color3.fromRGB(10, 8, 18),
+		Surface = Color3.fromRGB(17, 13, 30),
+		Row = Color3.fromRGB(22, 16, 40),
+		Control = Color3.fromRGB(32, 23, 58),
+		Log = Color3.fromRGB(12, 9, 24),
+		Border = initialAccent,
+		White = Color3.fromRGB(248, 250, 252),
+		Text = Color3.fromRGB(238, 232, 255),
+		Dim = Color3.fromRGB(156, 142, 186),
+		Accent = initialAccent,
+		AccentSoft = initialAccent:Lerp(Color3.fromRGB(255, 255, 255), 0.25),
+		AccentDark = initialAccent:Lerp(Color3.fromRGB(10, 8, 18), 0.65),
+		Green = Color3.fromRGB(74, 222, 128),
+		Red = Color3.fromRGB(248, 113, 113),
+		Amber = Color3.fromRGB(251, 191, 36),
+	}
+
+	local function hoverBtn(btn, c1, c2)
+		trackConn(btn.MouseEnter:Connect(function()
+			TweenService:Create(btn, TweenInfo.new(0.12), { BackgroundColor3 = c2 }):Play()
+		end))
+		trackConn(btn.MouseLeave:Connect(function()
+			TweenService:Create(btn, TweenInfo.new(0.12), { BackgroundColor3 = c1 }):Play()
+		end))
+	end
+
+	local riddleState = {
+		enabled = savedConfig.riddleSolver or false,
+		secureAnswer = true,
+		autoRedeem = true,
+	}
+
+	local httpRequest = (syn and syn.request) or http_request or request or (http and http.request)
+
+	local RiddleConfig = {
+		UseExternalAI = true,
+		Provider = "tavily",
+		Endpoint = "https://api.tavily.com/search",
+		ApiKey = (env and env.TAVILY_API_KEY) or "",
+		SearchDepth = "advanced",
+		MaxResults = 8,
+		IncludeAnswer = true,
+	}
+	env.ZolraxRiddleConfig = RiddleConfig
+	env.ZolraxLearnedRiddles = env.ZolraxLearnedRiddles or {}
+
+	local SAB_DB = {
+		["name"] = "SAMMY",
+		["my name"] = "SAMMY",
+		["real name"] = "SAMMY",
+		["creator name"] = "SAMMY",
+		["owner"] = "SAMMY",
+		["creator"] = "SAMMY",
+		["what is my real full name in real life"] = "SAMBRAKTA",
+		["roblox"] = "SPYDERSAMMY",
+		["roblox name"] = "SPYDERSAMMY",
+		["username"] = "SPYDERSAMMY",
+		["youtube"] = "SPYDERSAMMY",
+		["social media"] = "YOUTUBE",
+		["age"] = "24",
+		["how old am i"] = "24",
+		["birth year"] = "2002",
+		["year born"] = "2002",
+		["birth day"] = "FRIDAY",
+		["day born"] = "FRIDAY",
+		["birthday"] = "FRIDAY",
+		["birth month"] = "FEBRUARY",
+		["month born"] = "FEBRUARY",
+		["location"] = "BRAZIL",
+		["country"] = "BRAZIL",
+		["where do i live"] = "BRAZIL",
+		["my country"] = "ALGERIA",
+		["where am i from"] = "ALGERIA",
+		["birthplace"] = "ALGERIA",
+		["nationality"] = "BRAZILIAN",
+		["state"] = "SAOPAULO",
+		["city"] = "SAOPAULO",
+		["color"] = "BLUE",
+		["favorite color"] = "BLUE",
+		["sport"] = "FOOTBALL",
+		["favorite sport"] = "FOOTBALL",
+		["player"] = "RONALDO",
+		["favorite player"] = "RONALDO",
+		["food"] = "PIZZA",
+		["favorite food"] = "PIZZA",
+		["animal"] = "SPIDER",
+		["favorite animal"] = "SPIDER",
+		["game"] = "ROBLOX",
+		["favorite game"] = "ROBLOX",
+		["number"] = "SEVEN",
+		["favorite number"] = "SEVEN",
+		["cat"] = "NOVA",
+		["cat name"] = "NOVA",
+		["game name"] = "STEALABRAINROT",
+		["full name"] = "STEALABRAINROT",
+		["sab"] = "STEALABRAINROT",
+		["type of game"] = "SIMULATOR",
+		["maximum server size"] = "EIGHT",
+		["max server size"] = "EIGHT",
+		["players"] = "EIGHT",
+		["release month"] = "MAY",
+		["release year"] = "2025",
+		["when was sab made"] = "MAY162025",
+		["release date"] = "MAY162025",
+		["first update"] = "MUTATIONS",
+		["update"] = "MUTATIONS",
+		["trait"] = "LIGHTNING",
+		["first trait"] = "LIGHTNING",
+		["lightning"] = "MATEO",
+		["lightning trait"] = "MATEO",
+		["first mutation"] = "GOLD",
+		["second mutation"] = "DIAMOND",
+		["third mutation"] = "BLOODROT",
+		["fourth mutation"] = "RAINBOW",
+		["fifth mutation"] = "CANDY",
+		["sixth mutation"] = "LAVA",
+		["seventh mutation"] = "GALAXY",
+		["eighth mutation"] = "YINYANG",
+		["ninth mutation"] = "RADIOACTIVE",
+		["tenth mutation"] = "CURSED",
+		["eleventh mutation"] = "DIVINE",
+		["twelfth mutation"] = "CYBER",
+		["thirteenth mutation"] = "PHANTOM",
+		["fourteenth mutation"] = "CRYSTAL",
+		["evil"] = "CURSED",
+		["angelic"] = "DIVINE",
+		["best mutation"] = "DIVINE",
+		["latest mutation"] = "CRYSTAL",
+		["number of mutations"] = "14",
+		["total mutations"] = "THIRTEEN",
+		["first machine"] = "RAINBOWMACHINE",
+		["second machine"] = "BUBBLEGUMMACHINE",
+		["third machine"] = "FUSEMACHINE",
+		["fourth machine"] = "CRAFTMACHINE",
+		["fifth machine"] = "WITCHFUSE",
+		["sixth machine"] = "BRAINROTDEALER",
+		["seventh machine"] = "BRAINROTTRADER",
+		["eighth machine"] = "SANTASFUSE",
+		["ninth machine"] = "SANTASSHOP",
+		["tenth machine"] = "NEWYEARSMACHINE",
+		["eleventh machine"] = "DUELSMACHINE",
+		["twelfth machine"] = "CUPIDSMACHINE",
+		["thirteenth machine"] = "TRADEMACHINE",
+		["fourteenth machine"] = "DIVINEFUSE",
+		["fifteenth machine"] = "EGGINCUBATOR",
+		["sixteenth machine"] = "CYBERCRAFTMACHINE",
+		["seventeenth machine"] = "SUMMERFUSE",
+		["eighteenth machine"] = "LOSTRADERS",
+		["newest machine"] = "LOSTRADERS",
+		["number of machines"] = "18",
+		["headless horseman"] = "HEADLESSHORSEMAN",
+		["rarest brainrot"] = "POLAROIDINI",
+		["best brainrot"] = "STRAWBERRYELEPHANT",
+		["worst brainrot"] = "NOOBINIPIZZANINI",
+		["most popular brainrot"] = "DRAGONCANNELONNI",
+		["first brainrot added"] = "STRAWBERRYELEPHANT",
+		["oldest brainrot"] = "STRAWBERRYELEPHANT",
+		["second og added"] = "MEOWL",
+		["third og added"] = "SKIBIDITOILET",
+		["fifth og added"] = "JOHNPORK",
+		["og 1"] = "STRAWBERRYELEPHANT",
+		["og 2"] = "MEOWL",
+		["og 3"] = "SKIBIDITOILET",
+		["og 5"] = "JOHNPORK",
+		["highest rarity"] = "OG",
+		["lowest rarity"] = "COMMON",
+		["1st rarity"] = "COMMON",
+		["2nd rarity"] = "UNCOMMON",
+		["3rd rarity"] = "RARE",
+		["4th rarity"] = "EPIC",
+		["5th rarity"] = "LEGENDARY",
+		["6th rarity"] = "OG",
+		["total rarities"] = "SIX",
+		["how many rarities"] = "SIX",
+		["fire"] = "DRAGON",
+		["brother"] = "CERBERUS",
+		["won the world cup"] = "SPAIN",
+		["world cup"] = "SPAIN",
+		["who won the 2026 world cup"] = "SPAIN",
+		["worst game owner"] = "SECRETLOKII",
+		["worst secret"] = "KARKERKARKURKUR",
+		["discord"] = "blossom",
+		["discord server"] = "blossom",
+		["how many gold brainrots does the rainbow machine need"] = "25",
+		["where did griffin come from"] = "DIVINEFUSE",
+		["whos a egg"] = "STEAK",
+		["whos the best trait farmer"] = "RUSTYNICKLE40",
+		["who has the most aura"] = "CAYLUS",
+		["how old is steak"] = "25",
+		["whos steaks brother"] = "cruz",
+		["what food does cruz hate"] = "cheese",
+		["what color is my car"] = "RED",
+		["whats the first game i made"] = "CRABGAME",
+		["what do i eat on taco tuesday"] = "TACOS",
+		["whats my name and 67"] = "SAMMY67",
+		["whats the color of the sky and 67"] = "BLUE67",
+		["whats my age plus my name year"] = "24SAMMY2002",
+		["whats the best food duo"] = "PIZZAANDRANCH",
+		["whats the best og"] = "SPYDERELEPHANT",
+		["how much polaroidini are there exist"] = "24",
+		["how much headless horseman exist"] = "79",
+		["whats my name backwards"] = "YMMAS",
+		["whats my cats name backwords"] = "AVON",
+		["whats my name backwards and 67"] = "YMMAS67",
+		["what game have i made on fortnite"] = "ROBABANK",
+		["whats my favorite brainrot"] = "MEOWL",
+		["when did i began making roblox games"] = "2013",
+		["what element do dragons represent"] = "FIRE",
+		["what animal is tralalero"] = "SHARK",
+		["what season are we in"] = "SUMMER",
+		["whats on my chain"] = "SPIDER",
+		["whats on my left eye"] = "SPIDER",
+		["whats my name short for"] = "SAM",
+		["what is the name of the lead programmer on steal a brainrot"] = "HASTED",
+		["the team that won world cup and scored total"] = "7",
+		["whats my name age and month"] = "SAMMY24FEBRUARY",
+		["where was i born and my age"] = "BRAZIL24",
+		["my first original game plus my age"] = "CRABGAME24",
+		["the month and the day the ninth mutation came out"] = "APRIL18",
+		["how much would los dragons make as rainbow"] = "425000000",
+		["the first trait plus the currency the bee event drops plus how many rebirths"] = "FIREWORKSHONEY19",
+		["my name twice"] = "SAMMYSAMMY",
+		["my name 3 times"] = "SAMMYSAMMYSAMMY",
+		["age twice"] = "2424",
+		["country twice"] = "BRAZILBRAZIL",
+		["food twice"] = "PIZZAPIZZA",
+		["favorite color twice"] = "BLUEBLUE",
+		["favorite color 3 times"] = "BLUEBLUEBLUE",
+		["favorite color 5 times"] = "BLUEBLUEBLUEBLUEBLUE",
+		["favorite sport twice"] = "FOOTBALLFOOTBALL",
+		["favorite animal twice"] = "SPIDERSPIDER",
+		["favorite player twice"] = "RONALDORONALDO",
+		["rarest brainrot twice"] = "POLAROIDINIPOLAROIDINI",
+		["highest rarity twice"] = "OGOG",
+		["lightning trait twice"] = "MATEOMATEO",
+		["game name twice"] = "STEALABRAINROTSTEALABRAINROT",
+		["favorite number twice"] = "SEVENSEVEN",
+		["cat name twice"] = "NOVANOVA",
+		["cat name 3 times"] = "NOVANOVANOVA",
+		["username twice"] = "SPYDERSAMMYSPYDERSAMMY",
+	}
+
+	local SAB_MULTI = {
+		["what event did pot pumpkin come out in"] = { "HALLOWEEN", "HALLOWEENEVENT" },
+		["what craft did the la supreme come from"] = { "FIRSTFUSEMACHINE", "OGFUSEMACHINE" },
+	}
+
+	local SAB_RESKINS = {}
+
+	local function normalizeToken(raw)
+		if raw == nil then return nil end
+		local s = tostring(raw):upper()
+		if s:find(":") then
+			s = s:match(":([^:]+)$") or s
+		end
+		s = s:gsub("%s+", ""):gsub("[%?%.%,!\"'`\r\n]+", "")
+		if s == "" or s == "AND" or s:find("ATTHEEND") or s:find("ATTHESTART") then
+			return nil
+		end
+		return s
+	end
+
+	local function normalizeQuestion(text)
+		local l = text:lower()
+		local raw = trim(l:gsub("[%?%.%,!]", ""):gsub("%s+", " "))
+		local clean = l
+		clean = clean:gsub("what%s+is", ""):gsub("what%s+are", ""):gsub("what%s+was", ""):gsub("what%s+were", "")
+		clean = clean:gsub("who%s+is", ""):gsub("who%s+was", ""):gsub("when%s+is", ""):gsub("when%s+was", "")
+		clean = clean:gsub("where%s+is", ""):gsub("where%s+are", ""):gsub("how%s+old", ""):gsub("how%s+tall", "")
+		clean = clean:gsub("how%s+many", ""):gsub("how%s+much", ""):gsub("do%s+you%s+know", ""):gsub("can%s+you%s+tell", "")
+		clean = clean:gsub("tell%s+me", ""):gsub("i%s+need", ""):gsub("give%s+me", ""):gsub("what's", ""):gsub("whats", "")
+		clean = clean:gsub("am%s+i", ""):gsub("do%s+i", ""):gsub("did%s+i", ""):gsub("have%s+i", "")
+		clean = clean:gsub("^my%s+", ""):gsub("%s+my%s+", " "):gsub("^sammy[s]?%s+", ""):gsub("^sammys%s+", "")
+		clean = clean:gsub("the%s+", ""):gsub("%f[%a]a%f[%A]", ""):gsub("%f[%a]an%f[%A]", ""):gsub("of%s+", ""):gsub("for%s+", "")
+		clean = clean:gsub("[%?%.%,!]", ""):gsub("^%s+", ""):gsub("%s+$", "")
+		clean = clean:gsub("%d+", ""):gsub("%s+", " ")
+		return trim(clean), raw
+	end
+
+	local function lookupLearned(clean, raw)
+		local learned = env.ZolraxLearnedRiddles
+		if type(learned) ~= "table" then return nil end
+		local hit = learned[clean] or learned[raw]
+		if hit then
+			local tok = normalizeToken(hit)
+			if tok then return { tok } end
+		end
+		return nil
+	end
+
+	local function learnRiddleAnswer(questionText, answerTok)
+		if not questionText or not answerTok then return end
+		local tok = normalizeToken(answerTok)
+		if not tok or tok == "" then return end
+		local clean, raw = normalizeQuestion(questionText)
+		env.ZolraxLearnedRiddles = env.ZolraxLearnedRiddles or {}
+		if clean ~= "" then env.ZolraxLearnedRiddles[clean] = tok end
+		if raw ~= "" then env.ZolraxLearnedRiddles[raw] = tok end
+	end
+
+	local function localExactAnswers(text)
+		if not text or trim(text) == "" then return nil end
+		local clean, raw = normalizeQuestion(text)
+		local learned = lookupLearned(clean, raw)
+		if learned then return learned end
+		local multi = SAB_MULTI[clean] or SAB_MULTI[raw]
+		if multi then
+			local out = {}
+			for _, v in ipairs(multi) do
+				local tok = normalizeToken(v)
+				if tok then out[#out + 1] = tok end
+			end
+			if #out > 0 then return out end
+		end
+		local reskin = SAB_RESKINS[clean] or SAB_RESKINS[raw]
+		if reskin then
+			local tok = normalizeToken(reskin)
+			if tok then return { tok } end
+		end
+		local single = SAB_DB[clean] or SAB_DB[raw]
+		if single then
+			local tok = normalizeToken(single)
+			if tok then return { tok } end
+		end
+		return nil
+	end
+
+	local STOP_TOKENS = {
+		["THE"] = true, ["AND"] = true, ["FOR"] = true, ["WITH"] = true, ["FROM"] = true,
+		["WHAT"] = true, ["WHO"] = true, ["WHEN"] = true, ["WHERE"] = true, ["HOW"] = true,
+		["STEAL"] = true, ["BRAINROT"] = true, ["BRAINROTS"] = true, ["ROBLOX"] = true,
+		["SAMMY"] = true, ["SPYDERSAMMY"] = true, ["YOUTUBE"] = true, ["VIDEO"] = true,
+		["VIDEOS"] = true, ["WIKI"] = true, ["FANDOM"] = true, ["GAME"] = true, ["GAMES"] = true,
+		["IS"] = true, ["ARE"] = true, ["WAS"] = true, ["WERE"] = true, ["THIS"] = true,
+		["THAT"] = true, ["INTO"] = true, ["YOUR"] = true, ["MORE"] = true, ["MOST"] = true,
+		["MANY"] = true, ["MUCH"] = true, ["LIST"] = true, ["PAGE"] = true, ["INFO"] = true,
+		["EVENT"] = true, ["EVENTS"] = true, ["MACHINE"] = true, ["MACHINES"] = true,
+		["MUTATION"] = true, ["MUTATIONS"] = true, ["RARITY"] = true, ["RARITIES"] = true,
+		["TRAIT"] = true, ["TRAITS"] = true, ["ITEM"] = true, ["ITEMS"] = true,
+	}
+
+	local function buildSearchQueries(rawQuestion)
+		local q = trim(tostring(rawQuestion or ""))
+		local lower = q:lower()
+		local queries = {
+			'"Steal a Brainrot" ' .. q .. ' wiki trivia',
+			'Steal a Brainrot Roblox ' .. q,
+		}
+		if lower:find("mutation") or lower:find("machine") or lower:find("rarity") or lower:find("rarities") or lower:find("fuse") or lower:find("og") or lower:find("secret") or lower:find("brainrot") or lower:find("reskin") then
+			queries[#queries + 1] = '"Steal a Brainrot" fandom ' .. q
+		end
+		if lower:find("sammy") or lower:find("born") or lower:find("age") or lower:find("country") or lower:find("car") or lower:find("cat") or lower:find("food") or lower:find("color") then
+			queries[#queries + 1] = 'SpyderSammy "Steal a Brainrot" ' .. q
+		end
+		return queries
+	end
+
+	local function collectTavilyCandidates(parsed, questionText)
+		if type(parsed) ~= "table" then return {} end
+		local qLower = tostring(questionText or ""):lower()
+		local wantsNumber = qLower:find("how many") or qLower:find("how much")
+			or qLower:find("year") or qLower:find("age") or qLower:find("number")
+			or qLower:find("when") or qLower:find("total") or qLower:find("score")
+
+		local qKeywords = {}
+		for kw in qLower:gmatch("[%a]+") do
+			if #kw >= 4 then
+				qKeywords[kw:upper()] = true
+			end
+		end
+
+		local scored = {}
+		local function addFromSnippet(txt, baseWeight)
+			if type(txt) ~= "string" or trim(txt) == "" then return end
+			for word in txt:gmatch("[%w_]+") do
+				local tok = normalizeToken(word)
+				if tok and #tok >= 2 and not STOP_TOKENS[tok] and not qKeywords[tok] then
+					local sc = baseWeight
+					if wantsNumber then
+						if tok:match("^%d+$") then sc = sc + 8
+						elseif tok:match("%d") then sc = sc + 4 end
+					else
+						if tok:match("^[A-Z]+$") and #tok >= 3 and #tok <= 24 then sc = sc + 4
+						elseif tok:match("^[A-Z0-9]+$") and #tok >= 2 then sc = sc + 2 end
+					end
+					scored[#scored + 1] = { tok = tok, score = sc }
+				end
+			end
+		end
+
+		if type(parsed.answer) == "string" and trim(parsed.answer) ~= "" then
+			addFromSnippet(parsed.answer, 14)
+		end
+
+		if type(parsed.results) == "table" then
+			for idx, item in ipairs(parsed.results) do
+				if type(item) == "table" then
+					local weight = math.max(2, 10 - idx)
+					addFromSnippet(item.content, weight)
+					addFromSnippet(item.title, weight - 1)
+				end
+			end
+		end
+
+		table.sort(scored, function(a, b) return a.score > b.score end)
+		local seen, out = {}, {}
+		for _, entry in ipairs(scored) do
+			if not seen[entry.tok] then
+				seen[entry.tok] = true
+				out[#out + 1] = entry.tok
+				if #out >= 6 then break end
+			end
+		end
+		return out
+	end
+
+	local function runSingleTavilySearch(queryStr)
+		local key = trim(tostring(RiddleConfig.ApiKey or (env and env.TAVILY_API_KEY) or ""))
+		if key == "" or not key:match("^tvly%-") then
+			return nil, "Clé Tavily invalide ou absente"
+		end
+		if not httpRequest then
+			return nil, "HTTP indisponible"
+		end
+		local body = HttpService:JSONEncode({
+			query = queryStr,
+			search_depth = RiddleConfig.SearchDepth or "advanced",
+			max_results = RiddleConfig.MaxResults or 8,
+			include_answer = RiddleConfig.IncludeAnswer ~= false,
+		})
+		local ok, res = pcall(httpRequest, {
+			Url = RiddleConfig.Endpoint or "https://api.tavily.com/search",
+			Method = "POST",
+			Headers = {
+				["Content-Type"] = "application/json",
+				["Authorization"] = "Bearer " .. key,
+			},
+			Body = body,
+		})
+		if not ok or not res then
+			return nil, "Échec requête Tavily"
+		end
+		local sc = tonumber(res.StatusCode or res.Status)
+		if sc and sc ~= 200 then
+			return nil, "Tavily HTTP " .. tostring(sc)
+		end
+		if not res.Body then
+			return nil, "Réponse Tavily vide"
+		end
+		local pOk, parsed = pcall(HttpService.JSONDecode, HttpService, res.Body)
+		if not pOk or type(parsed) ~= "table" then
+			return nil, "JSON Tavily invalide"
+		end
+		return parsed, nil
+	end
+
+	local function queryAI(q, logCb)
+		if not RiddleConfig.UseExternalAI then
+			if logCb then logCb("Tavily désactivé (mode local)") end
+			return nil
+		end
+		local queries = buildSearchQueries(q)
+		for _, searchQuery in ipairs(queries) do
+			if logCb then logCb("Tavily -> " .. searchQuery:sub(1, 55)) end
+			local parsed, err = runSingleTavilySearch(searchQuery)
+			if parsed then
+				local candidates = collectTavilyCandidates(parsed, q)
+				if #candidates > 0 then
+					return candidates
+				end
+			elseif err and logCb then
+				logCb(err)
+			end
+		end
+		return nil
+	end
+
+	local function extractTimesMultiplier(t)
+		local l = t:lower()
+		if l:find("twice", 1, true) then return 2 end
+		if l:find("thrice", 1, true) then return 3 end
+		local n = tonumber(l:match("(%d+)%s*times"))
+		if n and n >= 2 and n <= 10 then return n end
+		return nil
+	end
+
+	local function stripMultiplierText(t)
+		local s = t:gsub("%s*%d+%s*[Tt]imes%s*", " "):gsub("%s*[Tt]wice%s*", " "):gsub("%s*[Tt]hrice%s*", " ")
+		s = trim(s)
+		return s ~= "" and s or t
+	end
+
+	local function stripTrailingNumber(t)
+		return trim(t:gsub("%s+%d+%s*$", ""))
+	end
+
+	local function splitAllParts(t)
+		local clean = (t or ""):gsub("%s+add%s+", " and "):gsub("%s*,%s*", " and "):gsub("%s+at%s+the%s+end", " "):gsub("%s+at%s+the%s+start", " ")
+		local parts = {}
+		for part in (clean .. " and "):gmatch("(.-)%s+and%s+") do
+			part = trim(part)
+			if part ~= "" then parts[#parts + 1] = part end
+		end
+		if #parts == 0 then parts[1] = trim(t or "") end
+		return parts
+	end
+
+	local function applySuffix(val, suffix)
+		if suffix and suffix ~= "" and val:sub(-#suffix) ~= suffix then
+			return val .. suffix
+		end
+		return val
+	end
+
+	local function resolvePartCandidates(part, cb)
+		local mult = extractTimesMultiplier(part)
+		local q = trim(stripTrailingNumber(stripMultiplierText(part)):gsub("%s+at%s+the%s+end%s*$", ""):gsub("%s+at%s+the%s+start%s*$", ""))
+		if q == "" then return nil end
+		local onlyNum = q:match("^%d+$")
+		if onlyNum then
+			local v = mult and string.rep(onlyNum, mult) or onlyNum
+			return { v }
+		end
+		local localList = localExactAnswers(q)
+		if localList and #localList > 0 then
+			local out = {}
+			for _, a in ipairs(localList) do
+				local tok = normalizeToken(a)
+				if tok then
+					out[#out + 1] = mult and string.rep(tok, mult) or tok
+				end
+			end
+			if #out > 0 then return out end
+		end
+		if cb then cb("Tavily: " .. q:sub(1, 40)) end
+		local cands = queryAI(q, cb)
+		if not cands or #cands == 0 then return nil end
+		local out = {}
+		for _, a in ipairs(cands) do
+			local tok = normalizeToken(a)
+			if tok then
+				out[#out + 1] = mult and string.rep(tok, mult) or tok
+			end
+		end
+		return #out > 0 and out or nil
+	end
+
+	local solveRiddle = function(text, cb)
+		local suffix = text:match("%s*(%d+)%s*$")
+		local parts = splitAllParts(text)
+		local answers = {}
+		for _, part in ipairs(parts) do
+			local ok, cands = pcall(resolvePartCandidates, part, cb)
+			if ok and type(cands) == "table" and cands[1] and cands[1] ~= "" then
+				answers[#answers + 1] = cands[1]
+			end
+		end
+		if #answers == 0 then
+			if cb then cb("Tavily full question") end
+			local cands = queryAI(stripTrailingNumber(text), cb)
+			if cands and cands[1] then return applySuffix(cands[1], suffix) end
+			return nil
+		end
+		return applySuffix(table.concat(answers, ""), suffix)
+	end
+
+	local solveRiddleMulti = function(text, cb)
+		local suffix = text:match("%s*(%d+)%s*$")
+		local parts = splitAllParts(text)
+		local partLists = {}
+		for _, part in ipairs(parts) do
+			local ok, cands = pcall(resolvePartCandidates, part, cb)
+			if ok and type(cands) == "table" and #cands > 0 then
+				local topTwo = {}
+				for i = 1, math.min(2, #cands) do
+					topTwo[#topTwo + 1] = cands[i]
+				end
+				partLists[#partLists + 1] = topTwo
+			end
+		end
+		if #partLists == 0 then
+			if cb then cb("Tavily full question") end
+			local cands = queryAI(stripTrailingNumber(text), cb)
+			if cands and #cands > 0 then
+				local out = {}
+				for i = 1, math.min(4, #cands) do
+					out[#out + 1] = applySuffix(cands[i], suffix)
+				end
+				return out
+			end
+			return nil
+		end
+		local combos = { "" }
+		for _, list in ipairs(partLists) do
+			local nc = {}
+			for _, p in ipairs(combos) do
+				for _, a in ipairs(list) do
+					nc[#nc + 1] = p .. a
+				end
+			end
+			combos = nc
+			if #combos > 8 then
+				local t = {}
+				for i = 1, 8 do t[i] = combos[i] end
+				combos = t
+			end
+		end
+		local seen, out = {}, {}
+		for _, c in ipairs(combos) do
+			local finalAns = applySuffix(c, suffix)
+			if finalAns ~= "" and not seen[finalAns] then
+				seen[finalAns] = true
+				out[#out + 1] = finalAns
+			end
+		end
+		return #out > 0 and out or nil
+	end
+
+	env.ZolraxRiddleResolver = {
+		Database = SAB_DB,
+		MultiDatabase = SAB_MULTI,
+		ReskinsDatabase = SAB_RESKINS,
+		Solve = solveRiddle,
+		SolveMulti = solveRiddleMulti,
+		Learn = learnRiddleAnswer,
+		Config = RiddleConfig,
+	}
+
+	local function isOurGui(i)
+		local p = i
+		for _ = 1, 12 do
+			if not p then break end
+			if p.Name == "ZolraxAutoCodeUI" or p.Name == "ZolraxAutoCodeFloat" or p.Name == "ZolraxOverlayFX" or p.Name == "MounHubUI" or p.Name == "SourcesHubRedeemerGui" then
+				return true
+			end
+			p = p.Parent
+		end
+		return false
+	end
+
+	local function isVisibleChain(inst)
+		local c = inst
+		while c do
+			if c:IsA("GuiObject") and not c.Visible then return false end
+			if c:IsA("ScreenGui") then return c.Enabled end
+			c = c.Parent
+		end
+		return true
+	end
+
+	local function findAllTextBoxes(pg)
+		local b = {}
+		for _, g in ipairs(pg:GetChildren()) do
+			if g:IsA("ScreenGui") and g.Enabled and not isOurGui(g) then
+				for _, d in ipairs(g:GetDescendants()) do
+					if d:IsA("TextBox") and not isOurGui(d) then
+						b[#b + 1] = d
+					end
+				end
+			end
+		end
+		return b
+	end
+
+	local function findCodeButtons(pg)
+		local btns = {}
+		for _, g in ipairs(pg:GetChildren()) do
+			if g:IsA("ScreenGui") and g.Enabled and not isOurGui(g) then
+				for _, d in ipairs(g:GetDescendants()) do
+					if (d:IsA("TextButton") or d:IsA("ImageButton")) and not isOurGui(d) then
+						local n = d.Name:lower()
+						local pn = (d.Parent and d.Parent.Name or ""):lower()
+						if (n:find("code") or n:find("redeem") or pn:find("code") or pn:find("redeem")) and isVisibleChain(d) then
+							btns[#btns + 1] = d
+						end
+					end
+				end
+			end
+		end
+		return btns
+	end
+
+	local function clickButton(btn)
+		if not btn then return false end
+		local any = false
+		any = pcall(function() btn.MouseButton1Click:Fire() end) or any
+		any = pcall(function() btn.Activated:Fire() end) or any
+		if typeof(firesignal) == "function" then
+			any = pcall(firesignal, btn.MouseButton1Click) or any
+			any = pcall(firesignal, btn.Activated) or any
+		end
+		if typeof(getconns) == "function" then
+			for _, sig in ipairs({ btn.MouseButton1Click, btn.Activated }) do
+				local ok, cs = pcall(getconns, sig)
+				if ok and type(cs) == "table" then
+					for _, c in ipairs(cs) do
+						if c and c.Enabled ~= false then
+							any = pcall(function() c:Fire() end) or any
+						end
+					end
+				end
+			end
+		end
+		if typeof(fireclick) == "function" then
+			any = pcall(fireclick, btn) or any
+		end
+		return any
+	end
+
+	local function fireBoxFocusLost(box)
+		if not box then return false end
+		local any = false
+		if typeof(firesignal) == "function" then
+			any = pcall(firesignal, box.FocusLost, true) or any
+		end
+		if typeof(getconns) == "function" then
+			local ok, cs = pcall(getconns, box.FocusLost)
+			if ok and type(cs) == "table" then
+				for _, c in ipairs(cs) do
+					local fn
+					pcall(function() fn = c.Function end)
+					if fn and typeof(getupvalues) == "function" and typeof(setupv) == "function" then
+						local uOk, ups = pcall(getupvalues, fn)
+						if uOk and type(ups) == "table" then
+							for i, v in pairs(ups) do
+								if type(v) == "boolean" and v == true then
+									pcall(setupv, fn, i, false)
+								end
+							end
+						end
+					end
+					if c and c.Enabled ~= false then
+						any = pcall(function() c:Fire(true) end) or any
+					end
+				end
+			end
+		end
+		return any
+	end
+
+	local function typeAndSubmitCode(code)
+		local pg = playerGui or player:FindFirstChildOfClass("PlayerGui")
+		if not pg then return false, "no PlayerGui" end
+
+		local cg = pg:FindFirstChild("Codes")
+		if cg then
+			if cg:IsA("ScreenGui") then cg.Enabled = true end
+			local cf = cg:FindFirstChild("Codes") or cg
+			if cf then
+				if cf:IsA("GuiObject") then cf.Visible = true end
+				local cur = cf
+				while cur and cur ~= cg do
+					if cur:IsA("GuiObject") then cur.Visible = true end
+					cur = cur.Parent
+				end
+				local box = nil
+				for _, d in ipairs(cf:GetDescendants()) do
+					if d:IsA("TextBox") and not isOurGui(d) then box = d; break end
+				end
+				local sb = nil
+				for _, d in ipairs(cf:GetDescendants()) do
+					if (d:IsA("TextButton") or d:IsA("ImageButton")) and not isOurGui(d) then
+						local n = d.Name:lower()
+						local txt = ""
+						pcall(function() txt = d.Text:lower() end)
+						if n:find("submit") or txt:find("submit") or n:find("redeem") or txt:find("redeem") or n:find("claim") or txt:find("confirm") or n:find("enter") then
+							sb = d
+							break
+						end
+					end
+				end
+				if not sb then
+					for _, d in ipairs(cf:GetDescendants()) do
+						if (d:IsA("TextButton") or d:IsA("ImageButton")) and not isOurGui(d) then
+							local n = d.Name:lower()
+							if not n:find("close") and not n:find("x") and not n:find("toggle") then
+								sb = d
+								break
+							end
+						end
+					end
+				end
+				if box then
+					pcall(function() box.Text = code end)
+					if sb then clickButton(sb) end
+					fireBoxFocusLost(box)
+					return true, "submitted"
+				end
+			end
+		end
+
+		local box = nil
+		for _, d in ipairs(findAllTextBoxes(pg)) do
+			if isVisibleChain(d) then
+				box = d
+				break
+			end
+		end
+
+		if not box then
+			for _, btn in ipairs(findCodeButtons(pg)) do
+				clickButton(btn)
+			end
+			for _, d in ipairs(findAllTextBoxes(pg)) do
+				if isVisibleChain(d) then
+					box = d
+					break
+				end
+			end
+		end
+
+		if not box then return false, "no codebox" end
+
+		pcall(function() box.Text = code end)
+		fireBoxFocusLost(box)
+
+		local p = box.Parent
+		for _ = 1, 8 do
+			if not p then break end
+			for _, d in ipairs(p:GetDescendants()) do
+				if (d:IsA("TextButton") or d:IsA("ImageButton")) and not isOurGui(d) and d ~= box then
+					local n = d.Name:lower()
+					local txt = ""
+					pcall(function() txt = d.Text:lower() end)
+					if (n:find("submit") or txt:find("submit") or n:find("redeem") or txt:find("redeem") or n:find("claim") or n:find("confirm") or n:find("enter") or n:find("send")) and isVisibleChain(d) then
+						clickButton(d)
+					end
+				end
+			end
+			p = p.Parent
+		end
+
+		return true, "submitted"
+	end
+
+	local function aceCodeBox()
+		local g = playerGui:FindFirstChild("Codes")
+		if not g then return nil end
+		local r = g:FindFirstChild("Codes") or g
+		local rd = r:FindFirstChild("CodeRedeem")
+		local b = rd and rd:FindFirstChild("TextBox")
+		if b and b:IsA("TextBox") then return b end
+		for _, o in ipairs(g:GetDescendants()) do
+			if o:IsA("TextBox") then return o end
+		end
+	end
+
+	local TogglesAdmin = {
+		Anchor = savedConfig.adminAnchor or false,
+		InstantBuy = savedConfig.adminInstantBuy or false,
+		AutoBuy = savedConfig.adminAutoBuy or false,
+	}
+
+	local AutoBuyState = { active = false, activePrompts = {} }
+	trackConn(ProximityPromptService.PromptShown:Connect(function(p)
+		if cleanedUp then return end
+		pcall(function()
+			if (p.ActionText or ""):lower():find("purchase") then
+				AutoBuyState.activePrompts[p] = true
+			end
+		end)
+	end))
+	trackConn(ProximityPromptService.PromptHidden:Connect(function(p) AutoBuyState.activePrompts[p] = nil end))
+	trackConn(ProximityPromptService.PromptTriggered:Connect(function(p) AutoBuyState.activePrompts[p] = nil end))
+
+	local purchaseRemote = nil
+	local function getPurchaseRemote()
+		if purchaseRemote and purchaseRemote.Parent then return purchaseRemote end
+		pcall(function()
+			local net = ReplicatedStorage:FindFirstChild("Packages") and ReplicatedStorage.Packages:FindFirstChild("Net")
+			if net then
+				for _, c in ipairs(net:GetChildren()) do
+					local n = c.Name or ""
+					if n:find("Buy") or n:find("Purchase") or n:find("Shop") then
+						purchaseRemote = c
+						return
+					end
+				end
+			end
+		end)
+		return purchaseRemote
+	end
+
+	local function firePurchase(pr)
+		if not pr or not pr.Parent or not pr.Enabled then return end
+		pcall(function() if fireproximityprompt then fireproximityprompt(pr) end end)
+		local r = getPurchaseRemote()
+		if r then
+			pcall(function()
+				if r:IsA("RemoteFunction") then
+					r:InvokeServer(pr.Parent)
+				elseif r:IsA("RemoteEvent") then
+					r:FireServer(pr.Parent)
+				end
+			end)
+		end
+	end
+
+	local AUTO_BUY_RANGE = 10
+	local function StartAutoBuy()
+		if AutoBuyState.active or cleanedUp then return end
+		AutoBuyState.active = true
+		AutoBuyState.activePrompts = {}
+		trackLoop(task.spawn(function()
+			while AutoBuyState.active and not cleanedUp do
+				task.wait(0.1)
+				if not AutoBuyState.active or cleanedUp then break end
+				local char = player.Character
+				local root = char and char:FindFirstChild("HumanoidRootPart")
+				for prompt, _ in pairs(AutoBuyState.activePrompts) do
+					if prompt and prompt.Parent and prompt.Enabled then
+						local inRange = true
+						if root then
+							local pp = prompt.Parent
+							local part = pp:IsA("BasePart") and pp or pp:FindFirstChildWhichIsA("BasePart")
+							if part then
+								inRange = (root.Position - part.Position).Magnitude <= AUTO_BUY_RANGE
+							end
+						end
+						if inRange then firePurchase(prompt) end
+					else
+						AutoBuyState.activePrompts[prompt] = nil
+					end
+				end
+			end
+		end))
+	end
+
+	local function StopAutoBuy()
+		AutoBuyState.active = false
+		AutoBuyState.activePrompts = {}
+	end
+
+	trackLoop(task.spawn(function()
+		local lastState = TogglesAdmin.AutoBuy
+		if lastState then StartAutoBuy() end
+		while task.wait(0.2) and not cleanedUp do
+			if TogglesAdmin.AutoBuy ~= lastState then
+				lastState = TogglesAdmin.AutoBuy
+				if lastState then StartAutoBuy() else StopAutoBuy() end
+			end
+		end
+	end))
+
+	local GiftConfig = {
+		ScanInterval = 0.25,
+		MaxDistance = 140,
+		PromptCooldown = 0.55,
+		ClickCooldown = 0.55,
+		RemoteCooldown = 1.10,
+		Keywords = {
+			"gift", "cadeau", "unwrap", "deballer", "déballer",
+			"present", "xmas", "noel", "noël", "santa", "candy"
+		},
+		ExcludedKeywords = {
+			"robux", "purchase", "buy", "sell", "shop", "store",
+			"steal", "voler", "lock", "unlock", "rebirth"
+		},
+	}
+
+	local GiftModuleState = {
+		Enabled = false,
+		OpenedCount = 0,
+		Cooldowns = {},
+		Connections = {},
+		LoopThread = nil,
+		Remotes = {},
+		Prompts = {},
+		ClickDetectors = {},
+		Targets = {},
+		Indexed = false,
+	}
+
+	local function trackGiftConn(conn)
+		if conn then
+			table.insert(GiftModuleState.Connections, conn)
+		end
+		return conn
+	end
+
+	local function normalizeGiftStr(text)
+		return string.lower(tostring(text or ""))
+	end
+
+	local function containsExcludedGift(str)
+		for _, bad in ipairs(GiftConfig.ExcludedKeywords) do
+			if string.find(str, bad, 1, true) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function matchesGiftKeyword(str)
+		if str == "" or containsExcludedGift(str) then
+			return false
+		end
+		for _, kw in ipairs(GiftConfig.Keywords) do
+			if string.find(str, kw, 1, true) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function getGiftAncestryText(inst)
+		local parts = {}
+		local cur = inst
+		for _ = 1, 6 do
+			if not cur or cur == Workspace then break end
+			if cur.Name ~= "" then
+				table.insert(parts, normalizeGiftStr(cur.Name))
+			end
+			cur = cur.Parent
+		end
+		return table.concat(parts, " ")
+	end
+
+	local function isGiftPrompt(prompt)
+		if not prompt or not prompt:IsA("ProximityPrompt") then return false end
+		local ok, matched = pcall(function()
+			local combined = table.concat({
+				normalizeGiftStr(prompt.ActionText),
+				normalizeGiftStr(prompt.ObjectText),
+				normalizeGiftStr(prompt.Name),
+				getGiftAncestryText(prompt.Parent),
+			}, " ")
+			return matchesGiftKeyword(combined)
+		end)
+		return ok and matched == true
+	end
+
+	local function isGiftClickDetector(cd)
+		if not cd or not cd:IsA("ClickDetector") then return false end
+		local ok, matched = pcall(function()
+			local combined = table.concat({
+				normalizeGiftStr(cd.Name),
+				getGiftAncestryText(cd.Parent),
+			}, " ")
+			return matchesGiftKeyword(combined)
+		end)
+		return ok and matched == true
+	end
+
+	local function isGiftTarget(inst)
+		if not inst or not (inst:IsA("Model") or inst:IsA("BasePart")) then return false end
+		local ok, matched = pcall(function()
+			local combined = table.concat({
+				normalizeGiftStr(inst.Name),
+				getGiftAncestryText(inst.Parent),
+			}, " ")
+			return matchesGiftKeyword(combined)
+		end)
+		return ok and matched == true
+	end
+
+	local function getGiftAnchorPart(inst)
+		if not inst or not inst.Parent then return nil end
+		if inst:IsA("BasePart") then return inst end
+		if inst:IsA("ProximityPrompt") or inst:IsA("ClickDetector") then
+			local p = inst.Parent
+			if p and p:IsA("Attachment") then p = p.Parent end
+			if p and p:IsA("BasePart") then return p end
+			if p and p:IsA("Model") then
+				return p.PrimaryPart or p:FindFirstChildWhichIsA("BasePart", true)
+			end
+		end
+		if inst:IsA("Model") then
+			return inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart", true)
+		end
+		return inst:FindFirstChildWhichIsA("BasePart", true)
+	end
+
+	local function refreshGiftRemotes()
+		local list = {}
+		if ReplicatedStorage then
+			for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
+				if desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction") or desc:IsA("UnreliableRemoteEvent") then
+					local n = normalizeGiftStr(desc.Name)
+					if (string.find(n, "gift", 1, true) or string.find(n, "unwrap", 1, true) or string.find(n, "cadeau", 1, true))
+						and not containsExcludedGift(n) then
+						table.insert(list, desc)
+					end
+				end
+			end
+		end
+		GiftModuleState.Remotes = list
+	end
+
+	local function fireGiftRemotes(targetInst)
+		local now = os.clock()
+		local key = targetInst or "__GLOBAL_GIFT_REMOTE__"
+		if GiftModuleState.Cooldowns[key] and now < GiftModuleState.Cooldowns[key] then
+			return false
+		end
+		GiftModuleState.Cooldowns[key] = now + GiftConfig.RemoteCooldown
+
+		if #GiftModuleState.Remotes == 0 then
+			refreshGiftRemotes()
+		end
+
+		local fired = false
+		for _, remote in ipairs(GiftModuleState.Remotes) do
+			if remote and remote.Parent then
+				local ok = pcall(function()
+					if remote:IsA("RemoteEvent") or remote:IsA("UnreliableRemoteEvent") then
+						if targetInst and targetInst.Parent then
+							remote:FireServer(targetInst)
+						else
+							remote:FireServer()
+						end
+					elseif remote:IsA("RemoteFunction") then
+						if targetInst and targetInst.Parent then
+							remote:InvokeServer(targetInst)
+						else
+							remote:InvokeServer()
+						end
+					end
+				end)
+				if ok then
+					fired = true
+				end
+			end
+		end
+		return fired
+	end
+
+	local function triggerGiftPrompt(prompt)
+		if not prompt or not prompt.Parent or not prompt.Enabled then return false end
+		local now = os.clock()
+		if GiftModuleState.Cooldowns[prompt] and now < GiftModuleState.Cooldowns[prompt] then
+			return false
+		end
+		GiftModuleState.Cooldowns[prompt] = now + GiftConfig.PromptCooldown
+
+		local origHold = prompt.HoldDuration
+		local origDist = prompt.MaxActivationDistance
+		local origLos = prompt.RequiresLineOfSight
+
+		pcall(function()
+			prompt.HoldDuration = 0
+			prompt.RequiresLineOfSight = false
+			if origDist < GiftConfig.MaxDistance then
+				prompt.MaxActivationDistance = GiftConfig.MaxDistance
+			end
+		end)
+
+		local okFire = false
+		if typeof(fireproximityprompt) == "function" then
+			okFire = pcall(fireproximityprompt, prompt, 0) or pcall(fireproximityprompt, prompt)
+		end
+		if not okFire then
+			okFire = pcall(function()
+				prompt:InputHoldBegin()
+				task.wait(0.04)
+				prompt:InputHoldEnd()
+			end)
+		end
+
+		pcall(function()
+			if prompt and prompt.Parent then
+				prompt.HoldDuration = origHold
+				prompt.MaxActivationDistance = origDist
+				prompt.RequiresLineOfSight = origLos
+			end
+		end)
+
+		pcall(fireGiftRemotes, prompt.Parent)
+		if okFire then
+			GiftModuleState.OpenedCount = GiftModuleState.OpenedCount + 1
+		end
+		return okFire
+	end
+
+	local function triggerGiftClickDetector(cd)
+		if not cd or not cd.Parent then return false end
+		local now = os.clock()
+		if GiftModuleState.Cooldowns[cd] and now < GiftModuleState.Cooldowns[cd] then
+			return false
+		end
+		GiftModuleState.Cooldowns[cd] = now + GiftConfig.ClickCooldown
+
+		local origDist = cd.MaxActivationDistance
+		pcall(function()
+			if origDist < GiftConfig.MaxDistance then
+				cd.MaxActivationDistance = GiftConfig.MaxDistance
+			end
+		end)
+
+		local okClick = false
+		if typeof(fireclickdetector) == "function" then
+			okClick = pcall(fireclickdetector, cd, 0) or pcall(fireclickdetector, cd)
+		end
+		if not okClick then
+			okClick = pcall(function()
+				cd.MouseClick:Fire(player)
+			end)
+		end
+
+		pcall(function()
+			if cd and cd.Parent then
+				cd.MaxActivationDistance = origDist
+			end
+		end)
+
+		pcall(fireGiftRemotes, cd.Parent)
+		if okClick then
+			GiftModuleState.OpenedCount = GiftModuleState.OpenedCount + 1
+		end
+		return okClick
+	end
+
+	local function indexGiftCandidate(obj)
+		if not obj or not obj.Parent or cleanedUp then return end
+		if obj:IsA("ProximityPrompt") then
+			if not GiftModuleState.Prompts[obj] and isGiftPrompt(obj) then
+				GiftModuleState.Prompts[obj] = true
+				if GiftModuleState.Enabled and obj.Enabled then
+					task.defer(function()
+						if not cleanedUp and GiftModuleState.Enabled and obj and obj.Parent and obj.Enabled then
+							triggerGiftPrompt(obj)
+						end
+					end)
+				end
+			end
+		elseif obj:IsA("ClickDetector") then
+			if not GiftModuleState.ClickDetectors[obj] and isGiftClickDetector(obj) then
+				GiftModuleState.ClickDetectors[obj] = true
+			end
+		elseif obj:IsA("Model") or obj:IsA("BasePart") then
+			if not GiftModuleState.Targets[obj] and isGiftTarget(obj) then
+				GiftModuleState.Targets[obj] = true
+			end
+		end
+	end
+
+	local function ensureGiftIndexed()
+		if GiftModuleState.Indexed or cleanedUp then return end
+		GiftModuleState.Indexed = true
+		refreshGiftRemotes()
+		trackLoop(task.spawn(function()
+			local descendants = Workspace:GetDescendants()
+			for i = 1, #descendants do
+				if cleanedUp then break end
+				indexGiftCandidate(descendants[i])
+				if i % 800 == 0 then
+					task.wait()
+				end
+			end
+		end))
+	end
+
+	local function getGiftRootPosition()
+		local char = player.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if root and root:IsA("BasePart") then
+			return root.Position
+		end
+		return nil
+	end
+
+	local function stepAutoGift()
+		if not GiftModuleState.Enabled or cleanedUp then return end
+		ensureGiftIndexed()
+
+		local rootPos = getGiftRootPosition()
+
+		for prompt in pairs(GiftModuleState.Prompts) do
+			if prompt and prompt.Parent then
+				if prompt.Enabled then
+					local part = getGiftAnchorPart(prompt)
+					local inRange = (not rootPos) or (not part) or ((rootPos - part.Position).Magnitude <= GiftConfig.MaxDistance)
+					if inRange then
+						triggerGiftPrompt(prompt)
+					end
+				end
+			else
+				GiftModuleState.Prompts[prompt] = nil
+			end
+		end
+
+		for cd in pairs(GiftModuleState.ClickDetectors) do
+			if cd and cd.Parent then
+				local part = getGiftAnchorPart(cd)
+				local inRange = (not rootPos) or (not part) or ((rootPos - part.Position).Magnitude <= GiftConfig.MaxDistance)
+				if inRange then
+					triggerGiftClickDetector(cd)
+				end
+			else
+				GiftModuleState.ClickDetectors[cd] = nil
+			end
+		end
+
+		for target in pairs(GiftModuleState.Targets) do
+			if target and target.Parent then
+				local part = getGiftAnchorPart(target)
+				local inRange = (not rootPos) or (not part) or ((rootPos - part.Position).Magnitude <= GiftConfig.MaxDistance)
+				if inRange then
+					local subPrompt = target:FindFirstChildWhichIsA("ProximityPrompt", true)
+					local subClick = target:FindFirstChildWhichIsA("ClickDetector", true)
+					if subPrompt and subPrompt.Enabled then
+						triggerGiftPrompt(subPrompt)
+					elseif subClick then
+						triggerGiftClickDetector(subClick)
+					else
+						fireGiftRemotes(target)
+					end
+				end
+			else
+				GiftModuleState.Targets[target] = nil
+			end
+		end
+	end
+
+	local function startGiftLoop()
+		if GiftModuleState.LoopThread or cleanedUp then return end
+		GiftModuleState.LoopThread = trackLoop(task.spawn(function()
+			while GiftModuleState.Enabled and not cleanedUp do
+				pcall(stepAutoGift)
+				task.wait(GiftConfig.ScanInterval)
+			end
+			GiftModuleState.LoopThread = nil
+		end))
+	end
+
+	local function setAutoGiftEnabled(enabled)
+		GiftModuleState.Enabled = (enabled == true) and (not cleanedUp)
+		if GiftModuleState.Enabled then
+			ensureGiftIndexed()
+			startGiftLoop()
+			task.defer(function()
+				if not cleanedUp and GiftModuleState.Enabled then
+					pcall(stepAutoGift)
+				end
+			end)
+		elseif GiftModuleState.LoopThread then
+			pcall(task.cancel, GiftModuleState.LoopThread)
+			GiftModuleState.LoopThread = nil
+		end
+	end
+
+	trackGiftConn(Workspace.DescendantAdded:Connect(function(desc)
+		if cleanedUp or not GiftModuleState.Enabled then return end
+		if desc:IsA("ProximityPrompt") or desc:IsA("ClickDetector") or desc:IsA("Model") or desc:IsA("BasePart") then
+			task.defer(function()
+				if not cleanedUp and GiftModuleState.Enabled and desc and desc.Parent then
+					indexGiftCandidate(desc)
+				end
+			end)
+		end
+	end))
+
+	trackGiftConn(Workspace.DescendantRemoving:Connect(function(desc)
+		GiftModuleState.Prompts[desc] = nil
+		GiftModuleState.ClickDetectors[desc] = nil
+		GiftModuleState.Targets[desc] = nil
+	end))
+
+	trackGiftConn(player.CharacterAdded:Connect(function()
+		table.clear(GiftModuleState.Cooldowns)
+	end))
+
+	local function cleanupGiftModule()
+		setAutoGiftEnabled(false)
+		for _, conn in ipairs(GiftModuleState.Connections) do
+			pcall(function() conn:Disconnect() end)
+		end
+		table.clear(GiftModuleState.Connections)
+		table.clear(GiftModuleState.Cooldowns)
+		table.clear(GiftModuleState.Prompts)
+		table.clear(GiftModuleState.ClickDetectors)
+		table.clear(GiftModuleState.Targets)
+		GiftModuleState.Indexed = false
+	end
+
+	env.ZolraxAutoGiftCleanup = cleanupGiftModule
+	env.SetZolraxAutoGift = setAutoGiftEnabled
+	env.GetZolraxAutoGiftStats = function()
+		return {
+			Enabled = GiftModuleState.Enabled,
+			OpenedCount = GiftModuleState.OpenedCount,
+		}
+	end
+
+	local HelperState = {
+		autoGift = savedConfig.helperAutoGift or false,
+		moveToGift = savedConfig.helperMoveToGift or false,
+		cooldowns = {},
+		openedCount = 0,
+		lastDebug = 0,
+		scannedAtStart = false,
+	}
+
+	local function scanAndUnwrapGifts()
+		if cleanedUp then return end
+		ensureGiftIndexed()
+		setAutoGiftEnabled(HelperState.autoGift == true)
+		if HelperState.autoGift then
+			pcall(stepAutoGift)
+			HelperState.openedCount = GiftModuleState.OpenedCount or HelperState.openedCount
+		end
+
+		if HelperState.moveToGift then
+			local char = player.Character
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+			local closestPos, closestDist = nil, math.huge
+			if root and humanoid then
+				for target in pairs(GiftModuleState.Targets) do
+					if target and target.Parent then
+						local part = getGiftAnchorPart(target)
+						if part then
+							local d = (root.Position - part.Position).Magnitude
+							if d < closestDist then
+								closestDist = d
+								closestPos = part.Position
+							end
+						end
+					end
+				end
+				if closestPos and closestDist > 6 then
+					pcall(function() humanoid:MoveTo(closestPos) end)
+				end
+			end
+		end
+	end
+
+	trackLoop(task.spawn(function()
+		while task.wait(0.25) and not cleanedUp do
+			if HelperState.autoGift or HelperState.moveToGift then
+				pcall(scanAndUnwrapGifts)
+			end
+		end
+	end))
+
+	trackLoop(task.spawn(function()
+		while task.wait(0.05) and not cleanedUp do
+			if TogglesAdmin.Anchor and player.Character then
+				pcall(function()
+					for _, p in ipairs(player.Character:GetDescendants()) do
+						if p:IsA("BasePart") then
+							p.Anchored = true
+						end
+					end
+				end)
+			end
+		end
+	end))
+
+	trackConn(player.CharacterAdded:Connect(function()
+		task.wait(0.5)
+		if cleanedUp then return end
+		if TogglesAdmin.Anchor then
+			pcall(function()
+				for _, p in ipairs(player.Character:GetDescendants()) do
+					if p:IsA("BasePart") then p.Anchored = true end
+				end
+			end)
+		end
+	end))
+
+	local function applyInstantBuy()
+		for _, p in ipairs(Workspace:GetDescendants()) do
+			if p:IsA("ProximityPrompt") then
+				p.HoldDuration = 0
+				p.MaxActivationDistance = 20
+			end
+		end
+	end
+
+	trackConn(Workspace.DescendantAdded:Connect(function(d)
+		if cleanedUp then return end
+		if d:IsA("ProximityPrompt") and TogglesAdmin.InstantBuy then
+			d.HoldDuration = 0
+			d.MaxActivationDistance = 20
+		end
+	end))
+
+	trackConn(player.CharacterRemoving:Connect(function() StopAutoBuy() end))
+
+	_G.FPSBoostPanel = (function()
+		local L = game:GetService("Lighting")
+		local P = game:GetService("Players")
+		local S = { on = false, conn = nil }
+		local function isP(m) return P:GetPlayerFromCharacter(m) ~= nil end
+		local function strip(o)
+			pcall(function()
+				if o:IsA("BasePart") then o.Material = Enum.Material.Plastic; o.Reflectance = 0; o.CastShadow = false; return end
+				if o:IsA("Decal") or o:IsA("Texture") then o.Transparency = 1; return end
+				local m = o:FindFirstAncestorOfClass("Model")
+				local pl = m and isP(m)
+				if o:IsA("ParticleEmitter") or o:IsA("Trail") or o:IsA("Beam") or o:IsA("Smoke") or o:IsA("Fire") or o:IsA("Sparkles") then
+					if not pl and o.Name ~= "PlotBeam" then o.Enabled = false end
+				end
+				if o:IsA("PointLight") or o:IsA("SpotLight") then o.Enabled = false end
+			end)
+		end
+		local function en()
+			S.on = true
+			for _, fn in ipairs({ setfpscap, set_fps_cap }) do
+				if type(fn) == "function" then pcall(fn, 9999) end
+			end
+			pcall(function()
+				L.GlobalShadows = false
+				L.FogEnd = 9e9
+				for _, v in pairs(L:GetChildren()) do
+					if v:IsA("PostEffect") then pcall(function() v.Enabled = false end) end
+				end
+			end)
+			trackLoop(task.spawn(function()
+				for _, o in ipairs(workspace:GetDescendants()) do
+					if not S.on or cleanedUp then break end
+					strip(o)
+				end
+			end))
+			if S.conn then S.conn:Disconnect() end
+			S.conn = workspace.DescendantAdded:Connect(function(o) if S.on and not cleanedUp then task.defer(strip, o) end end)
+		end
+		local function di()
+			S.on = false
+			if S.conn then S.conn:Disconnect(); S.conn = nil end
+		end
+		return { set = function(s) if s then en() else di() end end }
+	end)()
+
+	_G.setAntiLag = (function()
+		local S = { on = false, conn = nil, saved = nil }
+		local function d(i)
+			pcall(function()
+				if i:IsA("Accessory") or i:IsA("Hat") then i:Destroy(); return end
+				if i:IsA("BasePart") then i.Material = Enum.Material.Plastic; i.Reflectance = 0; i.CastShadow = false; return end
+				if i:IsA("Decal") or i:IsA("Texture") then i.Transparency = 1; return end
+				if i:IsA("Beam") then
+					if i.Name == "PlotBeam" or i.Name == "BestPetBeam" then return end
+					i.Enabled = false
+					return
+				end
+				if i:IsA("ParticleEmitter") or i:IsA("Trail") or i:IsA("Fire") or i:IsA("Smoke") or i:IsA("Sparkles") then
+					i.Enabled = false
+				end
+			end)
+		end
+		local function en()
+			S.on = true
+			local L = game:GetService("Lighting")
+			if not S.saved then
+				S.saved = { B = L.Brightness, G = L.GlobalShadows, F = L.FogEnd, D = L.EnvironmentDiffuseScale, Sp = L.EnvironmentSpecularScale, e = {} }
+				for _, c in ipairs(L:GetChildren()) do
+					if c:IsA("PostEffect") then S.saved.e[c] = c.Enabled end
+				end
+			end
+			L.GlobalShadows = false; L.FogEnd = 1e10; L.Brightness = 1; L.EnvironmentDiffuseScale = 0; L.EnvironmentSpecularScale = 0
+			for _, c in ipairs(L:GetChildren()) do
+				pcall(function()
+					if c:IsA("BlurEffect") or c:IsA("SunRaysEffect") or c:IsA("ColorCorrectionEffect") or c:IsA("BloomEffect") or c:IsA("DepthOfFieldEffect") then
+						c.Enabled = false
+					end
+				end)
+			end
+			for _, o in ipairs(workspace:GetDescendants()) do d(o) end
+			if S.conn then S.conn:Disconnect() end
+			S.conn = workspace.DescendantAdded:Connect(function(o) if S.on and not cleanedUp then d(o) end end)
+		end
+		local function di()
+			S.on = false
+			if S.conn then S.conn:Disconnect(); S.conn = nil end
+			pcall(function()
+				local L = game:GetService("Lighting")
+				if S.saved then
+					L.Brightness = S.saved.B; L.GlobalShadows = S.saved.G; L.FogEnd = S.saved.F; L.EnvironmentDiffuseScale = S.saved.D; L.EnvironmentSpecularScale = S.saved.Sp
+					for e, w in pairs(S.saved.e) do
+						if e and e.Parent then pcall(function() e.Enabled = w end) end
+					end
+				end
+			end)
+		end
+		return function(on) if on then en() else di() end; saveConfig() end
+	end)()
+
+	_G.RemoveAnimationPanel = (function()
+		local P = game:GetService("Players")
+		local S = { on = false, c = {}, a = {} }
+		local function isP(o)
+			return pcall(function()
+				local h = o.Parent
+				local m = h and h.Parent
+				if not m then return false end
+				if P:GetPlayerFromCharacter(m) then return true end
+				if h:IsA("Humanoid") and P:FindFirstChild(m.Name) then return true end
+				return false
+			end)
+		end
+		local function stop(a)
+			pcall(function()
+				for _, t in ipairs(a:GetPlayingAnimationTracks()) do t:Stop(0) end
+			end)
+		end
+		local function strip(o)
+			if not o:IsA("Animator") or S.a[o] or isP(o) then return end
+			stop(o)
+			pcall(function()
+				S.a[o] = o.AnimationPlayed:Connect(function(t)
+					if S.on and not cleanedUp then pcall(function() t:Stop(0) end) end
+				end)
+			end)
+		end
+		local function en()
+			S.on = true
+			for _, o in ipairs(workspace:GetDescendants()) do strip(o) end
+			if S.c.d then S.c.d:Disconnect() end
+			S.c.d = workspace.DescendantAdded:Connect(function(o)
+				if S.on and not cleanedUp and o:IsA("Animator") then
+					task.defer(function() if S.on and not cleanedUp and o.Parent then strip(o) end end)
+				end
+			end)
+		end
+		local function di()
+			S.on = false
+			for _, c in pairs(S.c) do if c then pcall(function() c:Disconnect() end) end end
+			S.c = {}
+			for o, c in pairs(S.a) do pcall(function() c:Disconnect() end); S.a[o] = nil end
+		end
+		return { set = function(s) if s then en() else di() end end }
+	end)()
+
+	_G.setRemoveAnimation = function(on) _G.RemoveAnimationPanel.set(on and true or false); saveConfig() end
+
+	_G.UnwalkPanel = (function()
+		local P = game:GetService("Players")
+		local R = game:GetService("RunService")
+		local LP = P.LocalPlayer
+		local U = { on = false, c = {}, a = nil, d = nil }
+		local function getA(c)
+			local h = c and c:FindFirstChildOfClass("Humanoid")
+			return h and h:FindFirstChildOfClass("Animator")
+		end
+		local function stop(c)
+			local a = getA(c)
+			if a then pcall(function() for _, t in ipairs(a:GetPlayingAnimationTracks()) do t:Stop(0) end end) end
+		end
+		local function hook(c)
+			if not c then return end
+			local an = c:FindFirstChild("Animate")
+			if an and (an:IsA("LocalScript") or an:IsA("Script")) then pcall(function() an.Disabled = true; U.d = an end) end
+			stop(c)
+			if U.a then pcall(function() U.a:Disconnect() end); U.a = nil end
+			local a = getA(c)
+			if a then
+				pcall(function()
+					U.a = a.AnimationPlayed:Connect(function(t)
+						if U.on and not cleanedUp then pcall(function() t:Stop(0) end) end
+					end)
+				end)
+			end
+		end
+		local function en()
+			U.on = true; hook(LP.Character)
+			for _, c in ipairs(U.c) do pcall(function() c:Disconnect() end) end
+			U.c = {}
+			U.c[1] = LP.CharacterAdded:Connect(function(c) task.wait(0.5); if U.on and not cleanedUp then hook(c) end end)
+			U.c[2] = R.Heartbeat:Connect(function() if U.on and not cleanedUp then stop(LP.Character) end end)
+		end
+		local function di()
+			U.on = false
+			for _, c in ipairs(U.c) do pcall(function() c:Disconnect() end) end
+			U.c = {}
+			if U.a then pcall(function() U.a:Disconnect() end); U.a = nil end
+			local an = U.d
+			if not (an and an.Parent) then local c = LP.Character; an = c and c:FindFirstChild("Animate") end
+			if an then pcall(function() an.Disabled = false end) end
+			U.d = nil
+		end
+		return { set = function(s) if s then en() else di() end end }
+	end)()
+
+	_G.setUnwalk = function(on) _G.UnwalkPanel.set(on); saveConfig() end
+
+	local function addCorner(p, r)
+		local v = Instance.new("UICorner")
+		v.CornerRadius = UDim.new(0, r)
+		v.Parent = p
+		return v
+	end
+
+	local function addStroke(p, c, t, tr)
+		local v = Instance.new("UIStroke")
+		v.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		v.Color = c
+		v.Thickness = t or 1
+		v.Transparency = tr or 0
+		v.Parent = p
+		return v
+	end
+
+	local function makeLabel(p, n, txt, sz, pos, ts, col, fn)
+		local l = Instance.new("TextLabel")
+		l.Name = n; l.Size = sz; l.Position = pos; l.BackgroundTransparency = 1
+		l.Text = txt; l.TextSize = ts; l.TextColor3 = col; l.Font = fn or Enum.Font.GothamMedium
+		l.TextXAlignment = Enum.TextXAlignment.Left; l.TextYAlignment = Enum.TextYAlignment.Center
+		l.Parent = p
+		return l
+	end
+
+	for _, nm in ipairs({ "ZolraxAutoCodeUI", "ZolraxAutoCodeFloat", "ZolraxOverlayFX", "MounHubUI", "CrystalAutoCodeUI", "AutoTypeCodesUI", "ACEPaste", "MounAutoCodeFloat" }) do
+		for _, parent in ipairs({ safeGetCoreGui(), playerGui }) do
+			if parent then
+				local old = parent:FindFirstChild(nm)
+				if old then pcall(function() old:Destroy() end) end
+			end
+		end
+	end
+
+	local themedElements = {}
+	local function registerThemed(inst, prop, role)
+		themedElements[#themedElements + 1] = { inst = inst, prop = prop, role = role }
+	end
+
+	local ZolraxOverlayFX = {}
+	do
+		local fxGui = Instance.new("ScreenGui")
+		fxGui.Name = "ZolraxOverlayFX"
+		fxGui.ResetOnSpawn = false
+		fxGui.IgnoreGuiInset = true
+		fxGui.DisplayOrder = 1008
+		fxGui.Enabled = true
+		if not pcall(function() local cg = safeGetCoreGui(); if cg then fxGui.Parent = cg else error("no CoreGui") end end) then
+			fxGui.Parent = playerGui
+		end
+
+		local topBar = Instance.new("Frame")
+		topBar.Name = "TopAutoCodeBar"
+		topBar.AnchorPoint = Vector2.new(0.5, 0)
+		topBar.Position = UDim2.new(0.5, 0, 0, 6)
+		topBar.Size = UDim2.fromOffset(316, 34)
+		topBar.BackgroundColor3 = COLORS.Window
+		topBar.BackgroundTransparency = 0.08
+		topBar.BorderSizePixel = 0
+		topBar.Visible = false
+		topBar.ZIndex = 40
+		topBar.Parent = fxGui
+		addCorner(topBar, 17)
+		local topStroke = addStroke(topBar, COLORS.Accent, 1.5, 0.15)
+		registerThemed(topStroke, "Color", "accent")
+
+		local topDot = Instance.new("Frame")
+		topDot.Name = "Dot"
+		topDot.Size = UDim2.fromOffset(8, 8)
+		topDot.Position = UDim2.new(0, 12, 0.5, -4)
+		topDot.BackgroundColor3 = COLORS.AccentSoft
+		topDot.BorderSizePixel = 0
+		topDot.ZIndex = 41
+		topDot.Parent = topBar
+		addCorner(topDot, 4)
+		registerThemed(topDot, "BackgroundColor3", "accentSoft")
+
+		local topText = Instance.new("TextLabel")
+		topText.Name = "TopText"
+		topText.Size = UDim2.new(1, -30, 1, 0)
+		topText.Position = UDim2.fromOffset(26, 0)
+		topText.BackgroundTransparency = 1
+		topText.Text = ""
+		topText.TextColor3 = COLORS.White
+		topText.TextSize = 11
+		topText.Font = Enum.Font.GothamBlack
+		topText.TextXAlignment = Enum.TextXAlignment.Left
+		topText.TextTruncate = Enum.TextTruncate.AtEnd
+		topText.ZIndex = 41
+		topText.Parent = topBar
+
+		local CYAN_MAIN = Color3.fromRGB(34, 211, 238)
+		local CYAN_NEON = Color3.fromRGB(6, 182, 212)
+		local CYAN_BRIGHT = Color3.fromRGB(165, 243, 252)
+		local CYAN_CORE = Color3.fromRGB(236, 254, 255)
+		local CYAN_DEEP = Color3.fromRGB(8, 51, 68)
+		local CYAN_BG = Color3.fromRGB(6, 20, 32)
+		local CYAN_BOX = Color3.fromRGB(10, 38, 56)
+
+		local centerAura = Instance.new("Frame")
+		centerAura.Name = "SpawnCenterAura"
+		centerAura.AnchorPoint = Vector2.new(0.5, 0.5)
+		centerAura.Position = UDim2.new(0.5, 0, 0.44, 0)
+		centerAura.Size = UDim2.fromOffset(424, 138)
+		centerAura.BackgroundColor3 = CYAN_NEON
+		centerAura.BackgroundTransparency = 0.78
+		centerAura.BorderSizePixel = 0
+		centerAura.Visible = false
+		centerAura.ZIndex = 45
+		centerAura.Parent = fxGui
+		addCorner(centerAura, 28)
+		addStroke(centerAura, CYAN_BRIGHT, 1.5, 0.25)
+
+		local auraGrad = Instance.new("UIGradient")
+		auraGrad.Rotation = 35
+		auraGrad.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, CYAN_BRIGHT),
+			ColorSequenceKeypoint.new(0.5, CYAN_MAIN),
+			ColorSequenceKeypoint.new(1, CYAN_DEEP),
+		})
+		auraGrad.Parent = centerAura
+
+		local crystalSpecs = {
+			{ x = 0.00, y = 0.00, ox = -8,  oy = -8,  w = 20, h = 42, rot = -36, z = 49, delay = 0.00 },
+			{ x = 0.05, y = 0.00, ox = 6,   oy = -14, w = 15, h = 30, rot = -12, z = 48, delay = 0.02 },
+			{ x = 0.14, y = 0.00, ox = -4,  oy = -16, w = 17, h = 34, rot = 14,  z = 49, delay = 0.04 },
+			{ x = 0.28, y = 0.00, ox = -6,  oy = -13, w = 14, h = 24, rot = -8,  z = 47, delay = 0.03 },
+			{ x = 0.50, y = 0.00, ox = -8,  oy = -17, w = 18, h = 36, rot = 0,   z = 49, delay = 0.05 },
+			{ x = 0.72, y = 0.00, ox = -6,  oy = -13, w = 14, h = 24, rot = 10,  z = 47, delay = 0.03 },
+			{ x = 0.86, y = 0.00, ox = -8,  oy = -16, w = 17, h = 34, rot = -14, z = 49, delay = 0.04 },
+			{ x = 0.95, y = 0.00, ox = -18, oy = -14, w = 15, h = 30, rot = 16,  z = 48, delay = 0.02 },
+			{ x = 1.00, y = 0.00, ox = -12, oy = -8,  w = 20, h = 42, rot = 36,  z = 49, delay = 0.00 },
+
+			{ x = 0.00, y = 0.32, ox = -14, oy = -12, w = 16, h = 30, rot = -58, z = 48, delay = 0.03 },
+			{ x = 0.00, y = 0.68, ox = -14, oy = -12, w = 16, h = 30, rot = -118, z = 48, delay = 0.04 },
+			{ x = 1.00, y = 0.32, ox = -2,  oy = -12, w = 16, h = 30, rot = 58,  z = 48, delay = 0.03 },
+			{ x = 1.00, y = 0.68, ox = -2,  oy = -12, w = 16, h = 30, rot = 118, z = 48, delay = 0.04 },
+
+			{ x = 0.00, y = 1.00, ox = -8,  oy = -34, w = 20, h = 42, rot = 36,  z = 49, delay = 0.01 },
+			{ x = 0.06, y = 1.00, ox = 4,   oy = -16, w = 15, h = 28, rot = 16,  z = 48, delay = 0.03 },
+			{ x = 0.18, y = 1.00, ox = -6,  oy = -18, w = 17, h = 32, rot = -12, z = 49, delay = 0.05 },
+			{ x = 0.36, y = 1.00, ox = -6,  oy = -12, w = 14, h = 22, rot = 8,   z = 47, delay = 0.04 },
+			{ x = 0.50, y = 1.00, ox = -8,  oy = -19, w = 18, h = 36, rot = 180, z = 49, delay = 0.06 },
+			{ x = 0.64, y = 1.00, ox = -6,  oy = -12, w = 14, h = 22, rot = -8,  z = 47, delay = 0.04 },
+			{ x = 0.82, y = 1.00, ox = -8,  oy = -18, w = 17, h = 32, rot = 12,  z = 49, delay = 0.05 },
+			{ x = 0.94, y = 1.00, ox = -18, oy = -16, w = 15, h = 28, rot = -16, z = 48, delay = 0.03 },
+			{ x = 1.00, y = 1.00, ox = -12, oy = -34, w = 20, h = 42, rot = -36, z = 49, delay = 0.01 },
+		}
+
+		local crystalShards = {}
+		for idx, sp in ipairs(crystalSpecs) do
+			local crystalHolder = Instance.new("Frame")
+			crystalHolder.Name = "CyanCrystal_" .. tostring(idx)
+			crystalHolder.Size = UDim2.fromOffset(sp.w, sp.h)
+			crystalHolder.Position = UDim2.new(sp.x, sp.ox, sp.y, sp.oy)
+			crystalHolder.Rotation = sp.rot
+			crystalHolder.BackgroundTransparency = 1
+			crystalHolder.BorderSizePixel = 0
+			crystalHolder.ZIndex = sp.z
+			crystalHolder.Parent = centerAura
+
+			local tipShard = Instance.new("Frame")
+			tipShard.Name = "Tip"
+			tipShard.AnchorPoint = Vector2.new(0.5, 0)
+			tipShard.Position = UDim2.new(0.5, 0, 0, 0)
+			tipShard.Size = UDim2.new(0.76, 0, 0.34, 0)
+			tipShard.Rotation = 45
+			tipShard.BackgroundColor3 = CYAN_BRIGHT
+			tipShard.BackgroundTransparency = 0.04
+			tipShard.BorderSizePixel = 0
+			tipShard.ZIndex = sp.z + 1
+			tipShard.Parent = crystalHolder
+			addStroke(tipShard, CYAN_CORE, 1.1, 0.15)
+
+			local bodyShard = Instance.new("Frame")
+			bodyShard.Name = "Body"
+			bodyShard.Position = UDim2.new(0.12, 0, 0.22, 0)
+			bodyShard.Size = UDim2.new(0.76, 0, 0.78, 0)
+			bodyShard.BackgroundColor3 = CYAN_MAIN
+			bodyShard.BackgroundTransparency = 0.05
+			bodyShard.BorderSizePixel = 0
+			bodyShard.ZIndex = sp.z
+			bodyShard.Parent = crystalHolder
+			addCorner(bodyShard, 3)
+			addStroke(bodyShard, CYAN_BRIGHT, 1.3, 0.1)
+
+			local bGrad = Instance.new("UIGradient")
+			bGrad.Rotation = 90
+			bGrad.Color = ColorSequence.new({
+				ColorSequenceKeypoint.new(0, CYAN_BRIGHT),
+				ColorSequenceKeypoint.new(0.55, CYAN_MAIN),
+				ColorSequenceKeypoint.new(1, CYAN_DEEP),
+			})
+			bGrad.Parent = bodyShard
+
+			local glint = Instance.new("Frame")
+			glint.Name = "Glint"
+			glint.Position = UDim2.new(0.24, 0, 0.12, 0)
+			glint.Size = UDim2.new(0.24, 0, 0.72, 0)
+			glint.BackgroundColor3 = CYAN_CORE
+			glint.BackgroundTransparency = 0.32
+			glint.BorderSizePixel = 0
+			glint.ZIndex = sp.z + 2
+			glint.Parent = crystalHolder
+			addCorner(glint, 2)
+
+			crystalShards[#crystalShards + 1] = {
+				holder = crystalHolder,
+				tip = tipShard,
+				body = bodyShard,
+				glint = glint,
+				baseRot = sp.rot,
+				delay = sp.delay,
+			}
+		end
+
+		local centerCard = Instance.new("Frame")
+		centerCard.Name = "SpawnCenterCard"
+		centerCard.AnchorPoint = Vector2.new(0.5, 0.5)
+		centerCard.Position = UDim2.fromScale(0.5, 0.5)
+		centerCard.Size = UDim2.fromOffset(386, 102)
+		centerCard.BackgroundColor3 = CYAN_BG
+		centerCard.BackgroundTransparency = 0.03
+		centerCard.BorderSizePixel = 0
+		centerCard.ClipsDescendants = true
+		centerCard.ZIndex = 46
+		centerCard.Parent = centerAura
+		addCorner(centerCard, 19)
+		addStroke(centerCard, CYAN_MAIN, 2.2, 0.04)
+
+		local cGrad = Instance.new("UIGradient")
+		cGrad.Rotation = 90
+		cGrad.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, CYAN_DEEP),
+			ColorSequenceKeypoint.new(0.52, CYAN_BG),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(4, 13, 22)),
+		})
+		cGrad.Parent = centerCard
+
+		local mediaBox = Instance.new("Frame")
+		mediaBox.Name = "BrainrotMediaBox"
+		mediaBox.Size = UDim2.fromOffset(74, 74)
+		mediaBox.Position = UDim2.fromOffset(10, 10)
+		mediaBox.BackgroundColor3 = CYAN_BOX
+		mediaBox.BackgroundTransparency = 0.1
+		mediaBox.BorderSizePixel = 0
+		mediaBox.ClipsDescendants = true
+		mediaBox.ZIndex = 47
+		mediaBox.Parent = centerCard
+		addCorner(mediaBox, 14)
+		addStroke(mediaBox, CYAN_BRIGHT, 1.5, 0.15)
+
+		local iconImage = Instance.new("ImageLabel")
+		iconImage.Name = "BrainrotIconImage"
+		iconImage.Size = UDim2.fromScale(1, 1)
+		iconImage.BackgroundTransparency = 1
+		iconImage.Image = ""
+		iconImage.ImageTransparency = 1
+		iconImage.ScaleType = Enum.ScaleType.Fit
+		iconImage.ZIndex = 48
+		iconImage.Parent = mediaBox
+
+		local viewFrame = Instance.new("ViewportFrame")
+		viewFrame.Name = "BrainrotViewport"
+		viewFrame.Size = UDim2.fromScale(1, 1)
+		viewFrame.BackgroundTransparency = 1
+		viewFrame.Visible = false
+		viewFrame.Ambient = Color3.fromRGB(200, 245, 255)
+		viewFrame.LightColor = Color3.fromRGB(220, 250, 255)
+		viewFrame.LightDirection = Vector3.new(-0.5, -1, -0.5)
+		viewFrame.ZIndex = 48
+		viewFrame.Parent = mediaBox
+
+		local vpCamera = Instance.new("Camera")
+		vpCamera.FieldOfView = 45
+		vpCamera.Parent = viewFrame
+		viewFrame.CurrentCamera = vpCamera
+
+		local fallbackBadge = Instance.new("TextLabel")
+		fallbackBadge.Name = "BrainrotFallbackBadge"
+		fallbackBadge.Size = UDim2.fromScale(1, 1)
+		fallbackBadge.BackgroundTransparency = 1
+		fallbackBadge.Text = "BR"
+		fallbackBadge.TextColor3 = CYAN_BRIGHT
+		fallbackBadge.TextSize = 24
+		fallbackBadge.Font = Enum.Font.GothamBlack
+		fallbackBadge.TextXAlignment = Enum.TextXAlignment.Center
+		fallbackBadge.TextYAlignment = Enum.TextYAlignment.Center
+		fallbackBadge.ZIndex = 49
+		fallbackBadge.Parent = mediaBox
+
+		local topTag = Instance.new("TextLabel")
+		topTag.Name = "Tag"
+		topTag.Size = UDim2.new(1, -104, 0, 16)
+		topTag.Position = UDim2.fromOffset(92, 10)
+		topTag.BackgroundTransparency = 1
+		topTag.Text = "CYAN CRYSTAL REDEEM"
+		topTag.TextColor3 = CYAN_BRIGHT
+		topTag.TextSize = 10
+		topTag.Font = Enum.Font.GothamBlack
+		topTag.TextXAlignment = Enum.TextXAlignment.Left
+		topTag.ZIndex = 47
+		topTag.Parent = centerCard
+
+		local ggLabel = Instance.new("TextLabel")
+		ggLabel.Name = "GGText"
+		ggLabel.Size = UDim2.new(1, -102, 0, 38)
+		ggLabel.Position = UDim2.fromOffset(92, 28)
+		ggLabel.BackgroundTransparency = 1
+		ggLabel.Text = ""
+		ggLabel.TextColor3 = COLORS.White
+		ggLabel.TextSize = 17
+		ggLabel.Font = Enum.Font.GothamBlack
+		ggLabel.TextXAlignment = Enum.TextXAlignment.Left
+		ggLabel.TextScaled = true
+		ggLabel.ZIndex = 47
+		ggLabel.Parent = centerCard
+
+		local timerTrack = Instance.new("Frame")
+		timerTrack.Name = "TimerTrack"
+		timerTrack.Size = UDim2.new(1, -24, 0, 4)
+		timerTrack.Position = UDim2.new(0, 12, 1, -10)
+		timerTrack.BackgroundColor3 = CYAN_DEEP
+		timerTrack.BorderSizePixel = 0
+		timerTrack.ZIndex = 47
+		timerTrack.Parent = centerCard
+		addCorner(timerTrack, 2)
+
+		local timerFill = Instance.new("Frame")
+		timerFill.Name = "TimerFill"
+		timerFill.Size = UDim2.fromScale(1, 1)
+		timerFill.BackgroundColor3 = CYAN_MAIN
+		timerFill.BorderSizePixel = 0
+		timerFill.ZIndex = 48
+		timerFill.Parent = timerTrack
+		addCorner(timerFill, 2)
+
+		local function clearViewportPreview()
+			for _, ch in ipairs(viewFrame:GetChildren()) do
+				if ch ~= vpCamera then
+					pcall(function() ch:Destroy() end)
+				end
+			end
+			viewFrame.Visible = false
+		end
+
+		local function isValidAssetId(raw)
+			local s = trim(tostring(raw or ""))
+			if s == "" then return nil end
+			if s:match("^rbxassetid://%d+$") or s:match("^rbxthumb://") then
+				return s
+			end
+			local digits = s:match("(%d+)")
+			if digits and #digits >= 5 then
+				return "rbxassetid://" .. digits
+			end
+			return nil
+		end
+
+		local function extractNameTokens(cleanName)
+			local tokens = {}
+			for w in tostring(cleanName or ""):lower():gmatch("[%w]+") do
+				if #w >= 2 and w ~= "the" and w ~= "and" and w ~= "og" then
+					tokens[#tokens + 1] = w
+				end
+			end
+			return tokens
+		end
+
+		local function scoreBrainrotMatch(haystack, compactNeedle, tokens)
+			local hLow = tostring(haystack or ""):lower()
+			if hLow == "" then return 0 end
+			local hCompact = hLow:gsub("[^%w]", "")
+			if compactNeedle ~= "" and hCompact == compactNeedle then
+				return 100
+			end
+			local matchedCount = 0
+			for _, tk in ipairs(tokens) do
+				if #tk >= 3 and hLow:find(tk, 1, true) then
+					matchedCount += 1
+				end
+			end
+			if #tokens > 0 and matchedCount == #tokens then
+				return 75 + matchedCount * 5
+			end
+			if compactNeedle ~= "" and #compactNeedle >= 4 and hCompact:find(compactNeedle, 1, true) then
+				return 50
+			end
+			if #tokens == 1 and matchedCount >= 1 then
+				return 45
+			end
+			if #tokens >= 2 and matchedCount >= 2 then
+				return 35 + matchedCount * 4
+			end
+			return 0
+		end
+
+		local function tryAttach3DModelPreview(cleanName)
+			clearViewportPreview()
+			local needle = cleanName:lower():gsub("[^%w]", "")
+			local tokens = extractNameTokens(cleanName)
+			if needle == "" and #tokens == 0 then return false end
+
+			local searchRoots = {}
+			for _, r in ipairs({ ReplicatedStorage, Workspace }) do
+				if r then searchRoots[#searchRoots + 1] = r end
+			end
+
+			local foundInst = nil
+			local bestScore = 0
+			for _, root in ipairs(searchRoots) do
+				local ok, descList = pcall(function() return root:GetDescendants() end)
+				if ok and type(descList) == "table" then
+					for _, d in ipairs(descList) do
+						if (d:IsA("Model") or d:IsA("BasePart")) and d.Name ~= "" then
+							local sc = scoreBrainrotMatch(d.Name, needle, tokens)
+							if sc > bestScore then
+								local hasPart = d:IsA("BasePart") or d:FindFirstChildWhichIsA("BasePart", true) ~= nil
+								if hasPart then
+									bestScore = sc
+									foundInst = d
+									if sc >= 100 then break end
+								end
+							end
+						end
+					end
+				end
+				if bestScore >= 100 then break end
+			end
+
+			if not foundInst then return false end
+
+			local okClone, cloned = pcall(function()
+				local c = foundInst:Clone()
+				for _, sub in ipairs(c:GetDescendants()) do
+					if sub:IsA("Script") or sub:IsA("LocalScript") or sub:IsA("BillboardGui") or sub:IsA("SurfaceGui") or sub:IsA("ProximityPrompt") or sub:IsA("ClickDetector") then
+						pcall(function() sub:Destroy() end)
+					elseif sub:IsA("BasePart") then
+						sub.Anchored = true
+						sub.CanCollide = false
+						sub.Massless = true
+					end
+				end
+				if c:IsA("BasePart") then
+					c.Anchored = true
+					c.CanCollide = false
+				end
+				return c
+			end)
+
+			if not okClone or not cloned then return false end
+
+			cloned.Parent = viewFrame
+			local cf, size
+			if cloned:IsA("Model") then
+				cf, size = cloned:GetBoundingBox()
+			elseif cloned:IsA("BasePart") then
+				cf, size = cloned.CFrame, cloned.Size
+			end
+			if not cf or not size then
+				clearViewportPreview()
+				return false
+			end
+
+			local maxDim = math.max(size.X, size.Y, size.Z, 1)
+			local dist = maxDim * 1.45
+			local center = cf.Position
+			vpCamera.CFrame = CFrame.lookAt(center + Vector3.new(dist * 0.65, dist * 0.35, dist * 0.85), center)
+			viewFrame.Visible = true
+			return true
+		end
+
+		local function isGenericUiIcon(normImg, node)
+			local low = tostring(normImg or ""):lower()
+			if low == "" then return true end
+			if node and node:IsA("ImageButton") then
+				local pName = (node.Parent and node.Parent.Name or ""):lower()
+				if pName:find("admin") or pName:find("annonce") or pName:find("panel") or pName:find("bar") then
+					return true
+				end
+			end
+			return false
+		end
+
+		local brainrotImageCache = env.ZolraxBrainrotImageCache or {}
+		env.ZolraxBrainrotImageCache = brainrotImageCache
+
+		local function normalizeRbxAsset(rawVal)
+			if rawVal == nil then return nil end
+			if type(rawVal) == "number" and rawVal > 10000 then
+				return "rbxassetid://" .. tostring(math.floor(rawVal))
+			end
+			local s = trim(tostring(rawVal))
+			if s == "" then return nil end
+			if s:match("^rbxassetid://%d+$") or s:match("^rbxthumb://") then
+				return s
+			end
+			local digits = s:match("(%d+)")
+			if digits and #digits >= 5 then
+				return "rbxassetid://" .. digits
+			end
+			return nil
+		end
+
+		local function extractAssetFromTavilyPayload(parsed, cleanName)
+			if type(parsed) ~= "table" then return nil end
+			local compactNeedle = cleanName:lower():gsub("[^%w]", "")
+			local tokens = extractNameTokens(cleanName)
+
+			local function scoreSnippet(txt)
+				return scoreBrainrotMatch(txt or "", compactNeedle, tokens)
+			end
+
+			local bestImg, bestScore = nil, 0
+
+			if type(parsed.images) == "table" then
+				for idx, imgEntry in ipairs(parsed.images) do
+					local urlOrId = nil
+					local desc = ""
+					if type(imgEntry) == "string" then
+						urlOrId = imgEntry
+					elseif type(imgEntry) == "table" then
+						urlOrId = imgEntry.url or imgEntry.image or imgEntry.src
+						desc = tostring(imgEntry.description or imgEntry.title or imgEntry.alt or "")
+					end
+					local norm = normalizeRbxAsset(urlOrId)
+					if norm then
+						local sc = scoreSnippet(desc) + math.max(1, 15 - idx)
+						if sc > bestScore then
+							bestScore = sc
+							bestImg = norm
+						end
+					end
+				end
+			end
+
+			local blobs = {}
+			if type(parsed.answer) == "string" then blobs[#blobs + 1] = parsed.answer end
+			if type(parsed.results) == "table" then
+				for _, item in ipairs(parsed.results) do
+					if type(item) == "table" then
+						local snippet = tostring(item.title or "") .. " " .. tostring(item.content or "")
+						local sc = scoreSnippet(snippet)
+						if sc > 0 then
+							blobs[#blobs + 1] = snippet
+							for assetMatch in snippet:gmatch("rbx[a-zA-Z0-9_]*://[%w_%-/%?=&]+") do
+								local norm = normalizeRbxAsset(assetMatch)
+								if norm and (sc + 20) > bestScore then
+									bestScore = sc + 20
+									bestImg = norm
+								end
+							end
+							for idMatch in snippet:gmatch("rbxassetid://(%d+)") do
+								local norm = "rbxassetid://" .. idMatch
+								if (sc + 25) > bestScore then
+									bestScore = sc + 25
+									bestImg = norm
+								end
+							end
+						end
+					end
+				end
+			end
+
+			if not bestImg then
+				local joined = table.concat(blobs, " ")
+				for idMatch in joined:gmatch("%f[%d](%d%d%d%d%d%d+)%f[^%d]") do
+					bestImg = "rbxassetid://" .. idMatch
+					break
+				end
+			end
+
+			return bestImg
+		end
+
+		local function queryBrainrotImageViaAI(cleanName, cb)
+			local keyCache = cleanName:lower():gsub("%s+", " ")
+			if brainrotImageCache[keyCache] then
+				return brainrotImageCache[keyCache]
+			end
+
+			local key = trim(tostring(RiddleConfig.ApiKey or (env and env.TAVILY_API_KEY) or ""))
+			if key == "" or not key:match("^tvly%-") or not httpRequest then
+				return nil
+			end
+
+			local queries = {
+				'"' .. cleanName .. '" "Steal a Brainrot" rbxassetid OR image OR wiki',
+				'Steal a Brainrot ' .. cleanName .. ' wiki icon image id',
+			}
+
+			for _, qStr in ipairs(queries) do
+				if cb then cb("AI Image -> " .. qStr:sub(1, 48)) end
+				local ok, res = pcall(httpRequest, {
+					Url = RiddleConfig.Endpoint or "https://api.tavily.com/search",
+					Method = "POST",
+					Headers = {
+						["Content-Type"] = "application/json",
+						["Authorization"] = "Bearer " .. key,
+					},
+					Body = HttpService:JSONEncode({
+						query = qStr,
+						search_depth = "advanced",
+						max_results = 6,
+						include_answer = true,
+						include_images = true,
+					}),
+				})
+				if ok and res and (tonumber(res.StatusCode or res.Status) or 200) == 200 and res.Body then
+					local pOk, parsed = pcall(HttpService.JSONDecode, HttpService, res.Body)
+					if pOk and type(parsed) == "table" then
+						local found = extractAssetFromTavilyPayload(parsed, cleanName)
+						if found then
+							brainrotImageCache[keyCache] = found
+							return found
+						end
+					end
+				end
+			end
+			return nil
+		end
+
+		local lastSpawnName = ""
+		local lastSpawnAt = 0
+
+		local function applyBrainrotVisual(cleanName)
+			iconImage.Image = ""
+			iconImage.ImageTransparency = 1
+			fallbackBadge.Visible = true
+			local initials = ""
+			for word in cleanName:gmatch("[%w]+") do
+				initials = initials .. word:sub(1, 1):upper()
+				if #initials >= 2 then break end
+			end
+			if initials == "" then initials = "BR" end
+			fallbackBadge.Text = initials
+
+			if tryAttach3DModelPreview(cleanName) then
+				fallbackBadge.Visible = false
+				return
+			end
+
+			local foundAssetId = nil
+			local compactNeedle = cleanName:lower():gsub("[^%w]", "")
+			local tokens = extractNameTokens(cleanName)
+
+			local function collectContextText(node)
+				local buf = {}
+				local p = node
+				for _ = 1, 7 do
+					if not p then break end
+					if p.Name and p.Name ~= "" then
+						buf[#buf + 1] = tostring(p.Name)
+					end
+					if p:IsA("TextLabel") or p:IsA("TextButton") or p:IsA("TextBox") then
+						if p.Text and p.Text ~= "" then
+							buf[#buf + 1] = tostring(p.Text)
+						end
+					end
+					p = p.Parent
+				end
+				local scanScope = (node.Parent and node.Parent.Parent) or node.Parent
+				if scanScope then
+					local okS, subList = pcall(function() return scanScope:GetDescendants() end)
+					if okS and type(subList) == "table" then
+						for i = 1, math.min(#subList, 40) do
+							local sObj = subList[i]
+							if sObj:IsA("TextLabel") or sObj:IsA("TextButton") then
+								if sObj.Text and sObj.Text ~= "" then
+									buf[#buf + 1] = tostring(sObj.Text)
+								end
+							elseif sObj:IsA("StringValue") then
+								buf[#buf + 1] = tostring(sObj.Value or "")
+							end
+						end
+					end
+				end
+				return table.concat(buf, " ")
+			end
+
+			local bestAssetScore = 0
+			local function scanContainerForAsset(container)
+				if not container then return end
+				local ok, list = pcall(function() return container:GetDescendants() end)
+				if not ok or type(list) ~= "table" then return end
+				for _, d in ipairs(list) do
+					if isOurGui(d) then continue end
+					if d:IsA("ImageLabel") or d:IsA("ImageButton") or d:IsA("Decal") or d:IsA("Texture") then
+						local rawImg = ""
+						if d:IsA("ImageLabel") or d:IsA("ImageButton") then
+							rawImg = tostring(d.Image or "")
+						else
+							rawImg = tostring(d.Texture or "")
+						end
+						local normImg = isValidAssetId(rawImg)
+						if normImg and not isGenericUiIcon(normImg, d) then
+							local ctx = collectContextText(d)
+							local sc = scoreBrainrotMatch(ctx, compactNeedle, tokens)
+							if sc >= 50 and sc > bestAssetScore then
+								bestAssetScore = sc
+								foundAssetId = normImg
+								if bestAssetScore >= 100 then break end
+							end
+						end
+					end
+				end
+			end
+
+			scanContainerForAsset(ReplicatedStorage)
+			if not foundAssetId then
+				scanContainerForAsset(Workspace)
+			end
+			if not foundAssetId then
+				scanContainerForAsset(playerGui)
+			end
+
+			if foundAssetId then
+				clearViewportPreview()
+				iconImage.Image = foundAssetId
+				iconImage.ImageTransparency = 0
+				fallbackBadge.Visible = false
+				return
+			end
+
+			local targetName = cleanName
+			trackLoop(task.spawn(function()
+				local aiImg = queryBrainrotImageViaAI(targetName, function(msg)
+					if not cleanedUp and type(setConsole) == "function" then
+						pcall(setConsole, msg, COLORS.Amber)
+					end
+				end)
+				if cleanedUp or not aiImg then return end
+				if lastSpawnName:lower() ~= targetName:lower() then return end
+				pcall(function()
+					clearViewportPreview()
+					iconImage.Image = aiImg
+					iconImage.ImageTransparency = 0
+					fallbackBadge.Visible = false
+				end)
+			end))
+		end
+
+		local topToken = 0
+		local spawnToken = 0
+
+		function ZolraxOverlayFX.SetTopProgress(currentText, step, total)
+			if cleanedUp then return end
+			topToken += 1
+			local tok = topToken
+			local safeTotal = math.max(1, tonumber(total) or 1)
+			local safeStep = math.clamp(tonumber(step) or 1, 0, safeTotal)
+			pcall(function()
+				topStroke.Color = COLORS.Accent
+				topDot.BackgroundColor3 = COLORS.AccentSoft
+				topText.Text = string.format("AUTO CODE : %s (%d/%d)", tostring(currentText or ""), safeStep, safeTotal)
+				topBar.Visible = true
+			end)
+			task.delay(4.5, function()
+				if cleanedUp or topToken ~= tok then return end
+				pcall(function() topBar.Visible = false end)
+			end)
+		end
+
+		function ZolraxOverlayFX.SetTopStatus(msg, isSuccess)
+			if cleanedUp or not msg or msg == "" then return end
+			topToken += 1
+			local tok = topToken
+			pcall(function()
+				topStroke.Color = isSuccess and COLORS.Green or COLORS.Accent
+				topDot.BackgroundColor3 = isSuccess and COLORS.Green or COLORS.Amber
+				topText.Text = tostring(msg)
+				topBar.Visible = true
+			end)
+			task.delay(3.5, function()
+				if cleanedUp or topToken ~= tok then return end
+				pcall(function() topBar.Visible = false end)
+			end)
+		end
+
+		function ZolraxOverlayFX.ShowBrainrotSpawn(brainrotName)
+			if cleanedUp then return end
+			local cleanName = trim(tostring(brainrotName or ""))
+			cleanName = cleanName:gsub("!+$", ""):gsub("^%s+", ""):gsub("%s+$", "")
+			if cleanName == "" then return end
+
+			local now = os.clock()
+			if cleanName:lower() == lastSpawnName:lower() and (now - lastSpawnAt) < 2.0 then
+				return
+			end
+			lastSpawnName = cleanName
+			lastSpawnAt = now
+
+			spawnToken += 1
+			local tok = spawnToken
+
+			pcall(function()
+				applyBrainrotVisual(cleanName)
+				ggLabel.Text = "GG YOU GOT " .. cleanName:upper()
+				timerFill.Size = UDim2.fromScale(1, 1)
+				centerAura.Visible = true
+				for idx, cData in ipairs(crystalShards) do
+					local dir = (idx % 2 == 0) and 1 or -1
+					cData.holder.Rotation = cData.baseRot - (dir * 10)
+					cData.body.BackgroundTransparency = 0.25
+					cData.glint.BackgroundTransparency = 0.65
+					task.delay(cData.delay, function()
+						if cleanedUp or spawnToken ~= tok or not centerAura.Visible then return end
+						TweenService:Create(cData.holder, TweenInfo.new(0.42, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+							Rotation = cData.baseRot + (dir * 5),
+						}):Play()
+						TweenService:Create(cData.body, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+							BackgroundTransparency = 0.02,
+						}):Play()
+						TweenService:Create(cData.glint, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+							BackgroundTransparency = 0.15,
+						}):Play()
+					end)
+				end
+				TweenService:Create(timerFill, TweenInfo.new(3.0, Enum.EasingStyle.Linear), {
+					Size = UDim2.fromScale(0, 1),
+				}):Play()
+			end)
+
+			if type(setConsole) == "function" then
+				pcall(setConsole, "🌟 GG YOU GOT " .. cleanName:upper(), COLORS.Green)
+			end
+
+			task.delay(3.0, function()
+				if cleanedUp or spawnToken ~= tok then return end
+				pcall(function() centerAura.Visible = false end)
+			end)
+		end
+
+		function ZolraxOverlayFX.Destroy()
+			pcall(function() fxGui:Destroy() end)
+		end
+	end
+
+	local FloatGui = Instance.new("ScreenGui")
+	FloatGui.Name = "ZolraxAutoCodeFloat"; FloatGui.ResetOnSpawn = false; FloatGui.IgnoreGuiInset = true; FloatGui.DisplayOrder = 998; FloatGui.Enabled = true
+	if not pcall(function() local cg = safeGetCoreGui(); if cg then FloatGui.Parent = cg else error("no CoreGui") end end) then FloatGui.Parent = playerGui end
+
+	local FloatAura = Instance.new("Frame")
+	FloatAura.Name = "FloatAura"; FloatAura.Size = UDim2.fromOffset(172, 52); FloatAura.Position = UDim2.new(0, 14, 0.5, -26)
+	FloatAura.BackgroundColor3 = COLORS.Accent; FloatAura.BackgroundTransparency = 0.78; FloatAura.BorderSizePixel = 0; FloatAura.ZIndex = 9; FloatAura.Parent = FloatGui
+	addCorner(FloatAura, 26)
+
+	local FloatBtn = Instance.new("TextButton")
+	FloatBtn.Name = "FloatBtn"; FloatBtn.Size = UDim2.fromOffset(162, 42); FloatBtn.Position = UDim2.fromOffset(5, 5)
+	FloatBtn.BackgroundColor3 = COLORS.Window; FloatBtn.BorderSizePixel = 0; FloatBtn.Text = ""; FloatBtn.AutoButtonColor = false; FloatBtn.Visible = true; FloatBtn.ZIndex = 10; FloatBtn.Parent = FloatAura
+	addCorner(FloatBtn, 21)
+	local floatStroke = addStroke(FloatBtn, COLORS.Accent, 1.8, 0.05)
+
+	local fs = Instance.new("Frame"); fs.Size = UDim2.fromOffset(28, 28); fs.Position = UDim2.fromOffset(7, 7); fs.BackgroundColor3 = COLORS.Control; fs.BorderSizePixel = 0; fs.ZIndex = 11; fs.Parent = FloatBtn; addCorner(fs, 9)
+	local fsStroke = addStroke(fs, COLORS.AccentSoft, 1.2, 0.1)
+	local fa = Instance.new("TextLabel"); fa.Text = "Z"; fa.Font = Enum.Font.GothamBlack; fa.TextScaled = true; fa.TextColor3 = COLORS.White; fa.BackgroundTransparency = 1; fa.Size = UDim2.fromScale(0.6, 0.75); fa.Position = UDim2.fromScale(0.5, 0.5); fa.AnchorPoint = Vector2.new(0.5, 0.5); fa.ZIndex = 12; fa.Parent = fs
+	local fl = Instance.new("TextLabel"); fl.Text = "ZOLRAX"; fl.Font = Enum.Font.GothamBlack; fl.TextSize = 13; fl.TextColor3 = COLORS.White; fl.BackgroundTransparency = 1; fl.Size = UDim2.new(1, -42, 1, 0); fl.Position = UDim2.fromOffset(42, 0); fl.TextXAlignment = Enum.TextXAlignment.Left; fl.TextYAlignment = Enum.TextYAlignment.Center; fl.ZIndex = 11; fl.Parent = FloatBtn
+
+	local GUI = Instance.new("ScreenGui")
+	GUI.Name = "ZolraxAutoCodeUI"; GUI.ResetOnSpawn = false; GUI.IgnoreGuiInset = true; GUI.DisplayOrder = 999; GUI.Enabled = true
+	if not pcall(function() local cg = safeGetCoreGui(); if cg then GUI.Parent = cg else error("no CoreGui") end end) then GUI.Parent = playerGui end
+
+	local WindowAura = Instance.new("Frame")
+	WindowAura.Name = "WindowAura"; WindowAura.Size = UDim2.fromOffset(338, 526); WindowAura.AnchorPoint = Vector2.new(1, 0); WindowAura.Position = UDim2.new(1, -10, 0, 10)
+	WindowAura.BackgroundColor3 = COLORS.Accent; WindowAura.BackgroundTransparency = 0.84; WindowAura.BorderSizePixel = 0; WindowAura.ZIndex = 0; WindowAura.Parent = GUI
+	addCorner(WindowAura, 20)
+
+	local Window = Instance.new("Frame")
+	Window.Name = "Window"; Window.Size = UDim2.fromOffset(324, 512); Window.Position = UDim2.fromOffset(7, 7)
+	Window.BackgroundColor3 = COLORS.Window; Window.BorderSizePixel = 0; Window.ClipsDescendants = true; Window.ZIndex = 1; Window.Parent = WindowAura
+	addCorner(Window, 16)
+	local windowStroke = addStroke(Window, COLORS.Accent, 1.8, 0.1)
+
+	local WindowScale = Instance.new("UIScale"); WindowScale.Name = "WindowScale"; WindowScale.Scale = math.clamp(savedConfig.uiScale or 1.0, 0.3, 1.2); WindowScale.Parent = WindowAura
+
+	local winGrad = Instance.new("UIGradient")
+	winGrad.Rotation = 135
+	winGrad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(20, 14, 36)),
+		ColorSequenceKeypoint.new(0.55, Color3.fromRGB(11, 8, 22)),
+		ColorSequenceKeypoint.new(1, COLORS.AccentDark),
+	})
+	winGrad.Parent = Window
+
+	local TopGlowBar = Instance.new("Frame")
+	TopGlowBar.Name = "TopGlowBar"; TopGlowBar.Size = UDim2.new(1, 0, 0, 3); TopGlowBar.Position = UDim2.fromOffset(0, 0)
+	TopGlowBar.BackgroundColor3 = COLORS.Accent; TopGlowBar.BorderSizePixel = 0; TopGlowBar.ZIndex = 4; TopGlowBar.Parent = Window
+
+	local Header = Instance.new("Frame"); Header.Name = "Header"; Header.Size = UDim2.new(1, 0, 0, 58); Header.BackgroundColor3 = COLORS.Surface; Header.BackgroundTransparency = 0.35; Header.BorderSizePixel = 0; Header.Active = true; Header.ZIndex = 3; Header.Parent = Window
+	local BM = Instance.new("Frame"); BM.Name = "BrandMark"; BM.Size = UDim2.fromOffset(34, 34); BM.Position = UDim2.fromOffset(14, 12); BM.BackgroundTransparency = 1; BM.ZIndex = 4; BM.Parent = Header
+	local sh = Instance.new("Frame"); sh.Name = "Shield"; sh.Size = UDim2.fromScale(1, 1); sh.BackgroundColor3 = COLORS.Control; sh.BorderSizePixel = 0; sh.ZIndex = 4; sh.Parent = BM; addCorner(sh, 10)
+	local shieldStroke = addStroke(sh, COLORS.AccentSoft, 1.4, 0.1)
+	local la = Instance.new("TextLabel"); la.Name = "ZLetter"; la.Text = "Z"; la.Font = Enum.Font.GothamBlack; la.TextScaled = true; la.TextColor3 = COLORS.White; la.BackgroundTransparency = 1; la.Size = UDim2.fromScale(0.62, 0.72); la.Position = UDim2.fromScale(0.5, 0.5); la.AnchorPoint = Vector2.new(0.5, 0.5); la.ZIndex = 5; la.Parent = sh
+
+	local TitleLabel = makeLabel(Header, "Title", "ZOLRAX CODE", UDim2.fromOffset(125, 20), UDim2.fromOffset(55, 11), 14, COLORS.White, Enum.Font.GothamBlack)
+	TitleLabel.ZIndex = 4
+	local SubTitleLabel = makeLabel(Header, "SubTitle", "AUTO + HELPER ENGINE", UDim2.fromOffset(135, 14), UDim2.fromOffset(55, 30), 9, COLORS.AccentSoft, Enum.Font.GothamBold)
+	SubTitleLabel.ZIndex = 4
+
+	local CBH = Instance.new("TextButton"); CBH.Name = "CloseBtn"; CBH.Size = UDim2.fromOffset(26, 26); CBH.Position = UDim2.new(1, -36, 0.5, -13); CBH.BackgroundColor3 = COLORS.Control; CBH.BorderSizePixel = 0; CBH.AutoButtonColor = false; CBH.Text = "—"; CBH.TextSize = 14; CBH.TextColor3 = COLORS.White; CBH.Font = Enum.Font.GothamBlack; CBH.ZIndex = 10; CBH.Parent = Header; addCorner(CBH, 8); addStroke(CBH, COLORS.Border, 1, 0.5)
+	trackConn(CBH.MouseEnter:Connect(function() TweenService:Create(CBH, TweenInfo.new(0.15), { BackgroundColor3 = COLORS.Red }):Play() end))
+	trackConn(CBH.MouseLeave:Connect(function() TweenService:Create(CBH, TweenInfo.new(0.15), { BackgroundColor3 = COLORS.Control }):Play() end))
+
+	local HB = Instance.new("TextButton"); HB.Name = "HelpButton"; HB.Size = UDim2.fromOffset(26, 26); HB.Position = UDim2.new(1, -65, 0.5, -13); HB.BackgroundColor3 = COLORS.Control; HB.BorderSizePixel = 0; HB.AutoButtonColor = false; HB.Text = "?"; HB.TextSize = 13; HB.TextColor3 = COLORS.Text; HB.Font = Enum.Font.GothamBold; HB.ZIndex = 10; HB.Parent = Header; addCorner(HB, 8); addStroke(HB, COLORS.Border, 1, 0.5); hoverBtn(HB, COLORS.Control, COLORS.Accent)
+	local SB = Instance.new("TextButton"); SB.Name = "SettingsButton"; SB.Size = UDim2.fromOffset(26, 26); SB.Position = UDim2.new(1, -94, 0.5, -13); SB.BackgroundColor3 = COLORS.Control; SB.BorderSizePixel = 0; SB.AutoButtonColor = false; SB.Text = "⚙"; SB.TextSize = 13; SB.TextColor3 = COLORS.White; SB.Font = Enum.Font.GothamBold; SB.ZIndex = 10; SB.Parent = Header; addCorner(SB, 8); addStroke(SB, COLORS.Border, 1, 0.5); hoverBtn(SB, COLORS.Control, COLORS.Accent)
+	local MB = Instance.new("TextButton"); MB.Name = "MenuButton"; MB.Size = UDim2.fromOffset(26, 26); MB.Position = UDim2.new(1, -123, 0.5, -13); MB.BackgroundColor3 = COLORS.Control; MB.BorderSizePixel = 0; MB.AutoButtonColor = false; MB.Text = "AA"; MB.TextSize = 10; MB.TextColor3 = COLORS.AccentSoft; MB.Font = Enum.Font.GothamBlack; MB.ZIndex = 10; MB.Parent = Header; addCorner(MB, 8); addStroke(MB, COLORS.Border, 1, 0.5); hoverBtn(MB, COLORS.Control, COLORS.Accent)
+
+	local HelpPanel = Instance.new("Frame")
+	HelpPanel.Name = "HelpPanel"; HelpPanel.Size = UDim2.fromOffset(330, 320); HelpPanel.Position = UDim2.new(0.5, -165, 0.5, -160)
+	HelpPanel.BackgroundColor3 = COLORS.Window; HelpPanel.BorderSizePixel = 0; HelpPanel.ZIndex = 100; HelpPanel.Parent = GUI; HelpPanel.Visible = false
+	addCorner(HelpPanel, 12); local helpStroke = addStroke(HelpPanel, COLORS.Accent, 1.5, 0.25)
+
+	local HelpHeader = Instance.new("TextLabel"); HelpHeader.Name = "HelpHeader"; HelpHeader.Size = UDim2.new(1, 0, 0, 36); HelpHeader.BackgroundColor3 = COLORS.Row; HelpHeader.BorderSizePixel = 0; HelpHeader.Text = "ZOLRAX CODE — GUIDE"; HelpHeader.TextSize = 13; HelpHeader.TextColor3 = COLORS.White; HelpHeader.Font = Enum.Font.GothamBlack; HelpHeader.ZIndex = 101; HelpHeader.Parent = HelpPanel; addCorner(HelpHeader, 10)
+	local CloseBtn = Instance.new("TextButton"); CloseBtn.Name = "CloseBtn"; CloseBtn.Size = UDim2.fromOffset(26, 26); CloseBtn.Position = UDim2.new(1, -32, 0, 5); CloseBtn.BackgroundColor3 = COLORS.Accent; CloseBtn.BorderSizePixel = 0; CloseBtn.AutoButtonColor = false; CloseBtn.Text = "X"; CloseBtn.TextSize = 14; CloseBtn.TextColor3 = COLORS.White; CloseBtn.Font = Enum.Font.GothamBold; CloseBtn.ZIndex = 102; CloseBtn.Parent = HelpPanel; addCorner(CloseBtn, 7)
+	trackConn(CloseBtn.MouseButton1Click:Connect(function() HelpPanel.Visible = false end))
+
+	local ScrollFrame = Instance.new("ScrollingFrame"); ScrollFrame.Name = "ScrollFrame"; ScrollFrame.Size = UDim2.new(1, -20, 1, -52); ScrollFrame.Position = UDim2.fromOffset(10, 44); ScrollFrame.BackgroundTransparency = 1; ScrollFrame.BorderSizePixel = 0; ScrollFrame.ScrollingDirection = Enum.ScrollingDirection.Y; ScrollFrame.ScrollBarThickness = 4; ScrollFrame.ScrollBarImageColor3 = COLORS.Accent; ScrollFrame.ZIndex = 101; ScrollFrame.Parent = HelpPanel; ScrollFrame.CanvasSize = UDim2.fromOffset(0, 0); ScrollFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+
+	local Explanations = {
+		{ name = "Auto code", desc = "Capture automatiquement les codes et affiche la barre en haut" },
+		{ name = "Auto submit", desc = "Envoie automatiquement une fois le nombre de mots atteint" },
+		{ name = "IA RIDDLE", desc = "Résout les énigmes via SAB_DB, mémoire apprise et Tavily" },
+		{ name = "CLEAR", desc = "Efface la console et réinitialise la session en cours" },
+	}
+	for idx, item in ipairs(Explanations) do
+		local ItemContainer = Instance.new("Frame"); ItemContainer.Name = item.name; ItemContainer.Size = UDim2.new(1, 0, 0, 54); ItemContainer.Position = UDim2.fromOffset(0, (idx - 1) * 60); ItemContainer.BackgroundColor3 = COLORS.Row; ItemContainer.BackgroundTransparency = 0.25; ItemContainer.BorderSizePixel = 0; ItemContainer.ZIndex = 102; ItemContainer.Parent = ScrollFrame; addCorner(ItemContainer, 8)
+		local ItemTitle = Instance.new("TextLabel"); ItemTitle.Size = UDim2.new(1, -15, 0, 18); ItemTitle.Position = UDim2.fromOffset(10, 4); ItemTitle.BackgroundTransparency = 1; ItemTitle.Text = "• " .. item.name; ItemTitle.TextSize = 11; ItemTitle.TextColor3 = COLORS.AccentSoft; ItemTitle.Font = Enum.Font.GothamBold; ItemTitle.TextXAlignment = Enum.TextXAlignment.Left; ItemTitle.ZIndex = 103; ItemTitle.Parent = ItemContainer
+		local DescLabel = Instance.new("TextLabel"); DescLabel.Size = UDim2.new(1, -15, 0, 28); DescLabel.Position = UDim2.fromOffset(10, 22); DescLabel.BackgroundTransparency = 1; DescLabel.Text = item.desc; DescLabel.TextSize = 9; DescLabel.TextColor3 = COLORS.Dim; DescLabel.Font = Enum.Font.GothamMedium; DescLabel.TextXAlignment = Enum.TextXAlignment.Left; DescLabel.TextYAlignment = Enum.TextYAlignment.Top; DescLabel.TextWrapped = true; DescLabel.ZIndex = 103; DescLabel.Parent = ItemContainer
+	end
+
+	do
+		local dragging, dragStart, startPos = false, nil, nil
+		trackConn(HelpHeader.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging = true; dragStart = input.Position; startPos = HelpPanel.Position
+				input.Changed:Connect(function()
+					if input.UserInputState == Enum.UserInputState.End or input.UserInputState == Enum.UserInputState.Cancel then dragging = false end
+				end)
+			end
+		end))
+		trackConn(UserInputService.InputChanged:Connect(function(input)
+			if not dragging or not dragStart or not startPos then return end
+			if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+				local delta = input.Position - dragStart
+				HelpPanel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+			end
+		end))
+	end
+
+	trackConn(HB.MouseButton1Click:Connect(function() HelpPanel.Visible = not HelpPanel.Visible end))
+
+	local SC = Instance.new("Frame"); SC.Name = "StatusContainer"; SC.Size = UDim2.new(1, -28, 0, 46); SC.Position = UDim2.fromOffset(14, 66); SC.BackgroundTransparency = 1; SC.ZIndex = 3; SC.Parent = Window
+	local LC = Instance.new("Frame"); LC.Name = "LastCodeBox"; LC.Size = UDim2.new(0.5, -5, 1, 0); LC.Position = UDim2.fromOffset(0, 0); LC.BackgroundColor3 = COLORS.Row; LC.BackgroundTransparency = 0.25; LC.BorderSizePixel = 0; LC.ZIndex = 3; LC.Parent = SC; addCorner(LC, 10)
+	local lcStroke = addStroke(LC, COLORS.Accent, 1, 0.55)
+	makeLabel(LC, "Label", "LAST CODE", UDim2.new(1, -12, 0, 14), UDim2.fromOffset(8, 4), 8, COLORS.Dim, Enum.Font.GothamBold).ZIndex = 4
+	local LCL = makeLabel(LC, "CodeValue", "—", UDim2.new(1, -12, 0, 20), UDim2.fromOffset(8, 20), 12, COLORS.Green, Enum.Font.GothamBlack)
+	LCL.ZIndex = 4
+
+	local LB = Instance.new("Frame"); LB.Name = "LatencyBox"; LB.Size = UDim2.new(0.5, -5, 1, 0); LB.Position = UDim2.new(0.5, 5, 0, 0); LB.BackgroundColor3 = COLORS.Row; LB.BackgroundTransparency = 0.25; LB.BorderSizePixel = 0; LB.ZIndex = 3; LB.Parent = SC; addCorner(LB, 10)
+	local lbStroke = addStroke(LB, COLORS.Accent, 1, 0.55)
+	makeLabel(LB, "Label", "DISPATCH (MS)", UDim2.new(1, -12, 0, 14), UDim2.fromOffset(8, 4), 8, COLORS.Dim, Enum.Font.GothamBold).ZIndex = 4
+	local LBL = makeLabel(LB, "LatencyValue", "0ms", UDim2.new(1, -12, 0, 20), UDim2.fromOffset(8, 20), 12, COLORS.AccentSoft, Enum.Font.GothamBlack)
+	LBL.ZIndex = 4
+
+	local CC = Instance.new("Frame"); CC.Name = "ContentContainer"; CC.Size = UDim2.new(1, 0, 1, -58); CC.Position = UDim2.fromOffset(0, 58); CC.BackgroundTransparency = 1; CC.ZIndex = 2; CC.Parent = Window
+	local Console = Instance.new("ScrollingFrame"); Console.Name = "Console"; Console.Size = UDim2.new(1, -28, 0, 150); Console.Position = UDim2.fromOffset(14, 60); Console.BackgroundColor3 = COLORS.Log; Console.BorderSizePixel = 0; Console.ClipsDescendants = true; Console.Active = true; Console.ScrollingEnabled = true; Console.ScrollingDirection = Enum.ScrollingDirection.Y; Console.ElasticBehavior = Enum.ElasticBehavior.WhenScrollable; Console.VerticalScrollBarInset = Enum.ScrollBarInset.ScrollBar; Console.CanvasSize = UDim2.fromOffset(0, 0); Console.AutomaticCanvasSize = Enum.AutomaticSize.None; Console.ScrollBarThickness = 4; Console.ScrollBarImageColor3 = COLORS.Accent; Console.ZIndex = 3; Console.Parent = CC; addCorner(Console, 10)
+	local consoleStroke = addStroke(Console, COLORS.Accent, 1, 0.6)
+	local CO = Instance.new("TextLabel"); CO.Name = "ConsoleOutput"; CO.Size = UDim2.new(1, -18, 0, 110); CO.AutomaticSize = Enum.AutomaticSize.Y; CO.Position = UDim2.fromOffset(9, 6); CO.BackgroundTransparency = 1; CO.RichText = true; CO.Text = '<font color="' .. colorToRgbStr(COLORS.AccentSoft) .. '">&gt;</font> <font color="rgb(165,152,198)">ZOLRAX CODE — ready...</font>'; CO.TextSize = 13; CO.Font = Enum.Font.Code; CO.TextColor3 = COLORS.Dim; CO.TextXAlignment = Enum.TextXAlignment.Left; CO.TextYAlignment = Enum.TextYAlignment.Top; CO.TextWrapped = true; CO.ZIndex = 4; CO.Parent = Console
+
+	local Settings = Instance.new("Frame"); Settings.Name = "Settings"; Settings.Size = UDim2.new(1, 0, 0, 175); Settings.Position = UDim2.fromOffset(0, 220); Settings.BackgroundTransparency = 1; Settings.ZIndex = 3; Settings.Parent = CC
+
+	local function uCC()
+		if not Console or not CO then return end
+		Console.CanvasSize = UDim2.fromOffset(0, CO.Position.Y.Offset + CO.AbsoluteSize.Y + 28)
+	end
+	trackConn(CO:GetPropertyChangedSignal("AbsoluteSize"):Connect(uCC))
+	task.defer(uCC)
+
+	do
+		local dr, adi, ds, sp, dm = false, nil, nil, nil, false
+		local DT = UserInputService.TouchEnabled and 10 or 3
+		local function stop(i)
+			if i ~= adi then return end
+			dr = false; adi = nil; ds = nil; sp = nil
+		end
+		trackConn(Header.InputBegan:Connect(function(i)
+			if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then return end
+			if dr then return end
+			dr = true; adi = i; ds = Vector2.new(i.Position.X, i.Position.Y); sp = WindowAura.Position; dm = false
+			i.Changed:Connect(function()
+				if i.UserInputState == Enum.UserInputState.End or i.UserInputState == Enum.UserInputState.Cancel then stop(i) end
+			end)
+		end))
+		trackConn(UserInputService.InputChanged:Connect(function(i)
+			if not dr or not adi then return end
+			local tt = adi.UserInputType == Enum.UserInputType.Touch and i == adi
+			local tm = adi.UserInputType == Enum.UserInputType.MouseButton1 and i.UserInputType == Enum.UserInputType.MouseMovement
+			if not tt and not tm then return end
+			local c = Vector2.new(i.Position.X, i.Position.Y)
+			local dl = c - ds
+			if not dm then
+				if dl.Magnitude < DT then return end
+				dm = true
+			end
+			WindowAura.Position = UDim2.new(sp.X.Scale, sp.X.Offset + dl.X, sp.Y.Scale, sp.Y.Offset + dl.Y)
+		end))
+	end
+
+	local function openHub() FloatGui.Enabled = false; GUI.Enabled = true end
+	local function closeHub() GUI.Enabled = false; FloatGui.Enabled = true; FloatBtn.Visible = true end
+	trackConn(CBH.MouseButton1Click:Connect(closeHub))
+	FloatGui.Enabled = true
+	FloatBtn.Visible = true
+
+	do
+		local fd, fs2, fp, fm = false, nil, nil, false
+		trackConn(FloatBtn.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				fd = true; fm = false; fs2 = i.Position; fp = FloatAura.Position
+			end
+		end))
+		trackConn(UserInputService.InputChanged:Connect(function(i)
+			if fd and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+				local d = i.Position - fs2
+				if d.Magnitude > 4 then
+					fm = true
+					FloatAura.Position = UDim2.new(fp.X.Scale, fp.X.Offset + d.X, fp.Y.Scale, fp.Y.Offset + d.Y)
+				end
+			end
+		end))
+		trackConn(UserInputService.InputEnded:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then fd = false end
+		end))
+		trackConn(FloatBtn.MouseButton1Click:Connect(function()
+			if fm then return end
+			openHub()
+		end))
+	end
+
+	local featureStates = {}
+	local CCC = { Dim = "rgb(156,142,186)", Amber = "rgb(251,191,36)", Green = "rgb(74,222,128)", Red = "rgb(248,113,113)", Cyan = "rgb(238,232,255)" }
+
+	scrollConsoleToBottom = function()
+		task.defer(function()
+			task.wait()
+			if cleanedUp or not Console then return end
+			uCC()
+			local b = math.max(0, Console.AbsoluteCanvasSize.Y - Console.AbsoluteWindowSize.Y)
+			Console.CanvasPosition = Vector2.new(0, b)
+		end)
+	end
+
+	setConsole = function(msg, col)
+		if cleanedUp or not CO then return end
+		col = col or COLORS.Dim
+		local function c2r(c)
+			if c == COLORS.Green then return CCC.Green end
+			if c == COLORS.Red then return CCC.Red end
+			if c == COLORS.Text then return CCC.Amber end
+			if c == COLORS.White then return CCC.Cyan end
+			if c == COLORS.Dim then return CCC.Dim end
+			return string.format("rgb(%d,%d,%d)", math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5))
+		end
+		local line = '<font color="' .. c2r(col) .. '">' .. tostring(msg) .. "</font>"
+		CO.Text = (CO.Text == "") and line or (CO.Text .. "\n\n" .. line)
+		scrollConsoleToBottom()
+	end
+
+	local function aCS(name, on)
+		if cleanedUp or not CO then return end
+		local st = on and "ON" or "OFF"
+		local sc2 = on and CCC.Green or CCC.Red
+		local line = '<font color="' .. CCC.Dim .. '">[setting]</font> <font color="' .. CCC.Amber .. '">' .. name .. '</font> <font color="' .. CCC.Dim .. '">-&gt;</font> <font color="' .. sc2 .. '">' .. st .. '</font>'
+		CO.Text = (CO.Text == "") and line or (CO.Text .. "\n\n" .. line)
+		scrollConsoleToBottom()
+	end
+
+	registerThemed(COLORS, "Accent", "accent")
+	registerThemed(TopGlowBar, "BackgroundColor3", "accent")
+	registerThemed(FloatAura, "BackgroundColor3", "accent")
+	registerThemed(WindowAura, "BackgroundColor3", "accent")
+	registerThemed(floatStroke, "Color", "accent")
+	registerThemed(windowStroke, "Color", "accent")
+	registerThemed(fsStroke, "Color", "accentSoft")
+	registerThemed(shieldStroke, "Color", "accentSoft")
+	registerThemed(helpStroke, "Color", "accent")
+	registerThemed(lcStroke, "Color", "accent")
+	registerThemed(lbStroke, "Color", "accent")
+	registerThemed(consoleStroke, "Color", "accent")
+	registerThemed(Console, "ScrollBarImageColor3", "accent")
+	registerThemed(ScrollFrame, "ScrollBarImageColor3", "accent")
+	registerThemed(CloseBtn, "BackgroundColor3", "accent")
+	registerThemed(SubTitleLabel, "TextColor3", "accentSoft")
+	registerThemed(LBL, "TextColor3", "accentSoft")
+	registerThemed(MB, "TextColor3", "accentSoft")
+
+	local activeToggleRefs = {}
+
+	local function applyAutoCodeColor(newColor, hexLabelStr)
+		if typeof(newColor) ~= "Color3" then return end
+		COLORS.Accent = newColor
+		COLORS.Border = newColor
+		COLORS.AccentSoft = newColor:Lerp(Color3.fromRGB(255, 255, 255), 0.25)
+		COLORS.AccentDark = newColor:Lerp(Color3.fromRGB(10, 8, 18), 0.65)
+		if hexLabelStr then
+			savedConfig.customColorHex = hexLabelStr
+		else
+			local r = math.clamp(math.floor(newColor.R * 255 + 0.5), 0, 255)
+			local g = math.clamp(math.floor(newColor.G * 255 + 0.5), 0, 255)
+			local b = math.clamp(math.floor(newColor.B * 255 + 0.5), 0, 255)
+			savedConfig.customColorHex = string.format("#%02X%02X%02X", r, g, b)
+		end
+		saveConfig()
+		winGrad.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(20, 14, 36)),
+			ColorSequenceKeypoint.new(0.55, Color3.fromRGB(11, 8, 22)),
+			ColorSequenceKeypoint.new(1, COLORS.AccentDark),
+		})
+		for i = #themedElements, 1, -1 do
+			local entry = themedElements[i]
+			if entry.inst and entry.inst.Parent then
+				local col = (entry.role == "accentSoft") and COLORS.AccentSoft or COLORS.Accent
+				pcall(function()
+					entry.inst[entry.prop] = col
+				end)
+			elseif entry.inst ~= COLORS then
+				table.remove(themedElements, i)
+			end
+		end
+		for i = #activeToggleRefs, 1, -1 do
+			local ref = activeToggleRefs[i]
+			if ref.btn and ref.btn.Parent then
+				if ref.isOn() then
+					ref.btn.BackgroundColor3 = COLORS.Accent
+				end
+			else
+				table.remove(activeToggleRefs, i)
+			end
+		end
+	end
+
+	resetSessionData = function()
+		_capturedParts = {}
+		_lastSubmittedParts = {}
+		_seen = {}
+		_lastStatusMsg = nil
+		_lastDetectedCode = ""
+		if LCL then LCL.Text = "—" end
+		if LBL then LBL.Text = "0ms" end
+		if CO then
+			CO.Text = '<font color="' .. colorToRgbStr(COLORS.AccentSoft) .. '">&gt;</font> <font color="rgb(165,152,198)">cleared...</font>'
+			scrollConsoleToBottom()
+			task.delay(0.25, function()
+				if not cleanedUp and CO then
+					CO.Text = '<font color="' .. colorToRgbStr(COLORS.AccentSoft) .. '">&gt;</font> <font color="rgb(165,152,198)">ZOLRAX CODE — ready...</font>'
+					scrollConsoleToBottom()
+				end
+			end)
+		end
+	end
+
+	local function makeClearButton(parentFrame, pos, width)
+		local btn = Instance.new("TextButton")
+		btn.Name = "ClearButton"
+		btn.Size = UDim2.fromOffset(width, 32)
+		btn.Position = pos
+		btn.BackgroundColor3 = COLORS.Control
+		btn.BorderSizePixel = 0
+		btn.AutoButtonColor = false
+		btn.Text = "CLEAR"
+		btn.TextSize = 11
+		btn.TextColor3 = COLORS.White
+		btn.Font = Enum.Font.GothamBlack
+		btn.ZIndex = 10
+		btn.Parent = parentFrame
+		addCorner(btn, 9)
+		local st = addStroke(btn, COLORS.Accent, 1.2, 0.35)
+		registerThemed(st, "Color", "accent")
+		trackConn(btn.MouseButton1Click:Connect(resetSessionData))
+		trackConn(btn.MouseEnter:Connect(function()
+			TweenService:Create(btn, TweenInfo.new(0.12), { BackgroundColor3 = COLORS.Accent }):Play()
+		end))
+		trackConn(btn.MouseLeave:Connect(function()
+			TweenService:Create(btn, TweenInfo.new(0.12), { BackgroundColor3 = COLORS.Control }):Play()
+		end))
+		return btn
+	end
+
+	local activeTab = "MAIN"
+	local createMainSettings
+
+	local function showUISettings()
+		activeToggleRefs = {}
+		for _, c in ipairs(Settings:GetChildren()) do c:Destroy() end
+		Settings.Position = UDim2.fromOffset(0, 4); Settings.Size = UDim2.new(1, 0, 0, 446)
+
+		local BB = Instance.new("TextButton"); BB.Name = "BackButton"; BB.Size = UDim2.fromOffset(26, 26); BB.Position = UDim2.fromOffset(14, 4); BB.BackgroundColor3 = COLORS.Control; BB.BorderSizePixel = 0; BB.AutoButtonColor = false; BB.Text = "←"; BB.TextSize = 14; BB.TextColor3 = COLORS.White; BB.Font = Enum.Font.GothamBold; BB.ZIndex = 8; BB.Parent = Settings; addCorner(BB, 8); addStroke(BB, COLORS.Accent, 1, 0.5); hoverBtn(BB, COLORS.Control, COLORS.Accent)
+		trackConn(BB.MouseButton1Click:Connect(function() activeTab = "MAIN"; Console.Visible = true; SC.Visible = true; createMainSettings() end))
+
+		local AL = Instance.new("TextLabel"); AL.Size = UDim2.new(1, -90, 0, 26); AL.Position = UDim2.fromOffset(45, 4); AL.BackgroundTransparency = 1; AL.Text = "RÉGLAGES"; AL.TextSize = 13; AL.TextColor3 = COLORS.White; AL.Font = Enum.Font.GothamBlack; AL.TextXAlignment = Enum.TextXAlignment.Center; AL.ZIndex = 8; AL.Parent = Settings
+
+		local ColorCard = Instance.new("Frame")
+		ColorCard.Name = "AutoCodeColorCard"; ColorCard.Size = UDim2.new(1, -28, 0, 102); ColorCard.Position = UDim2.fromOffset(14, 34)
+		ColorCard.BackgroundColor3 = COLORS.Row; ColorCard.BackgroundTransparency = 0.2; ColorCard.BorderSizePixel = 0; ColorCard.ZIndex = 6; ColorCard.Parent = Settings
+		addCorner(ColorCard, 10); local ccStroke = addStroke(ColorCard, COLORS.Accent, 1.2, 0.35)
+		registerThemed(ccStroke, "Color", "accent")
+
+		makeLabel(ColorCard, "ColorTitle", "CODE COULEUR (HEX / RGB / NOM)", UDim2.new(1, -90, 0, 18), UDim2.fromOffset(10, 5), 9, COLORS.AccentSoft, Enum.Font.GothamBlack).ZIndex = 7
+		local PreviewChip = Instance.new("Frame")
+		PreviewChip.Name = "ColorPreview"; PreviewChip.Size = UDim2.fromOffset(24, 18); PreviewChip.Position = UDim2.new(1, -34, 0, 5)
+		PreviewChip.BackgroundColor3 = COLORS.Accent; PreviewChip.BorderSizePixel = 0; PreviewChip.ZIndex = 7; PreviewChip.Parent = ColorCard
+		addCorner(PreviewChip, 5); addStroke(PreviewChip, COLORS.White, 1, 0.5)
+		registerThemed(PreviewChip, "BackgroundColor3", "accent")
+
+		local ColorInput = Instance.new("TextBox")
+		ColorInput.Name = "ColorInput"; ColorInput.Size = UDim2.new(1, -94, 0, 26); ColorInput.Position = UDim2.fromOffset(10, 26)
+		ColorInput.BackgroundColor3 = COLORS.Window; ColorInput.BorderSizePixel = 0; ColorInput.ClearTextOnFocus = false
+		ColorInput.Text = savedConfig.customColorHex or "#A855F7"; ColorInput.PlaceholderText = "#FF00AA ou 255,0,170"
+		ColorInput.TextSize = 11; ColorInput.TextColor3 = COLORS.White; ColorInput.Font = Enum.Font.Code
+		ColorInput.ZIndex = 8; ColorInput.Parent = ColorCard
+		addCorner(ColorInput, 7); local ciStroke = addStroke(ColorInput, COLORS.Accent, 1, 0.45)
+		registerThemed(ciStroke, "Color", "accent")
+
+		local ApplyColorBtn = Instance.new("TextButton")
+		ApplyColorBtn.Name = "ApplyColorBtn"; ApplyColorBtn.Size = UDim2.fromOffset(68, 26); ApplyColorBtn.Position = UDim2.new(1, -78, 0, 26)
+		ApplyColorBtn.BackgroundColor3 = COLORS.Accent; ApplyColorBtn.BorderSizePixel = 0; ApplyColorBtn.AutoButtonColor = false
+		ApplyColorBtn.Text = "APPLIQUER"; ApplyColorBtn.TextSize = 9; ApplyColorBtn.TextColor3 = COLORS.White; ApplyColorBtn.Font = Enum.Font.GothamBlack
+		ApplyColorBtn.ZIndex = 9; ApplyColorBtn.Parent = ColorCard
+		addCorner(ApplyColorBtn, 7)
+		registerThemed(ApplyColorBtn, "BackgroundColor3", "accent")
+
+		local presets = {
+			{ label = "VIOLET", hex = "#A855F7" },
+			{ label = "CYAN", hex = "#06B6D4" },
+			{ label = "ROSE", hex = "#EC4899" },
+			{ label = "VERT", hex = "#22C55E" },
+			{ label = "OR", hex = "#F59E0B" },
+			{ label = "ROUGE", hex = "#EF4444" },
+		}
+		local presetButtons = {}
+		local function refreshPresetSelection(activeHex)
+			local target = tostring(activeHex or ""):upper()
+			for _, item in ipairs(presetButtons) do
+				local isSel = (item.hex:upper() == target)
+				item.stroke.Color = isSel and COLORS.White or COLORS.AccentSoft
+				item.stroke.Thickness = isSel and 2 or 1
+				item.stroke.Transparency = isSel and 0.05 or 0.55
+			end
+		end
+
+		local presetWidth = math.floor((324 - 28 - ((#presets - 1) * 4)) / #presets)
+		for idx, pr in ipairs(presets) do
+			local cParsed = parseColorInput(pr.hex) or COLORS.Accent
+			local pBtn = Instance.new("TextButton")
+			pBtn.Name = "Preset_" .. pr.label
+			pBtn.Size = UDim2.fromOffset(presetWidth, 24)
+			pBtn.Position = UDim2.fromOffset(8 + (idx - 1) * (presetWidth + 4), 60)
+			pBtn.BackgroundColor3 = cParsed
+			pBtn.BorderSizePixel = 0; pBtn.AutoButtonColor = false
+			pBtn.Text = pr.label; pBtn.TextSize = 8; pBtn.TextColor3 = COLORS.White; pBtn.Font = Enum.Font.GothamBlack
+			pBtn.ZIndex = 10; pBtn.Parent = ColorCard
+			addCorner(pBtn, 5)
+			local pStroke = addStroke(pBtn, COLORS.AccentSoft, 1, 0.55)
+			presetButtons[#presetButtons + 1] = { hex = pr.hex, btn = pBtn, stroke = pStroke }
+			trackConn(pBtn.MouseButton1Click:Connect(function()
+				local col, normHex = parseColorInput(pr.hex)
+				if col then
+					ColorInput.Text = normHex
+					PreviewChip.BackgroundColor3 = col
+					refreshPresetSelection(normHex)
+					setConsole("📋 Code " .. normHex .. " (" .. pr.label .. ") placé — clique sur APPLIQUER", COLORS.AccentSoft)
+				end
+			end))
+		end
+		refreshPresetSelection(ColorInput.Text)
+
+		local function commitCustomColor()
+			local col, normHex = parseColorInput(ColorInput.Text)
+			if col then
+				ColorInput.Text = normHex
+				PreviewChip.BackgroundColor3 = col
+				refreshPresetSelection(normHex)
+				applyAutoCodeColor(col, normHex)
+				setConsole("🎨 Couleur Auto Code -> " .. normHex, COLORS.Green)
+			else
+				setConsole("❌ Couleur invalide (ex: #FF00AA ou 255,0,170)", COLORS.Red)
+			end
+		end
+		trackConn(ApplyColorBtn.MouseButton1Click:Connect(commitCustomColor))
+		trackConn(ColorInput.FocusLost:Connect(function(enterPressed)
+			if enterPressed then commitCustomColor() end
+		end))
+
+		local function mVT(y, txt, key, applyF)
+			local r = Instance.new("Frame"); r.Size = UDim2.new(1, -28, 0, 24); r.Position = UDim2.fromOffset(14, y); r.BackgroundColor3 = COLORS.Row; r.BackgroundTransparency = 0.25; r.BorderSizePixel = 0; r.ZIndex = 6; r.Parent = Settings; addCorner(r, 8); addStroke(r, COLORS.Border, 1, 0.65)
+			makeLabel(r, "L", txt, UDim2.new(1, -60, 1, 0), UDim2.fromOffset(10, 0), 10, COLORS.White, Enum.Font.GothamMedium).ZIndex = 7
+			local on = savedConfig[key] and true or false
+			local b = Instance.new("TextButton"); b.Size = UDim2.fromOffset(44, 18); b.Position = UDim2.new(1, -50, 0.5, -9); b.BackgroundColor3 = on and COLORS.Accent or COLORS.Control; b.BorderSizePixel = 0; b.AutoButtonColor = false; b.Text = on and "ON" or "OFF"; b.TextSize = 8; b.TextColor3 = COLORS.White; b.Font = Enum.Font.GothamBold; b.ZIndex = 8; b.Parent = r; addCorner(b, 6)
+			activeToggleRefs[#activeToggleRefs + 1] = { btn = b, isOn = function() return on end }
+			local function tf()
+				on = not on; savedConfig[key] = on; saveConfig()
+				b.Text = on and "ON" or "OFF"; b.BackgroundColor3 = on and COLORS.Accent or COLORS.Control
+				if applyF then pcall(applyF, on) end
+			end
+			trackConn(b.MouseButton1Click:Connect(tf))
+			trackConn(r.InputBegan:Connect(function(i)
+				if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+					local p = i.Position; local bp = b.AbsolutePosition; local bs = b.AbsoluteSize
+					if not (p.X >= bp.X and p.X <= bp.X + bs.X and p.Y >= bp.Y and p.Y <= bp.Y + bs.Y) then tf() end
+				end
+			end))
+		end
+
+		mVT(142, "Start Redeemer on Trigger", "autoSnipe", function(s)
+			_autoSnipeEnabled = s; savedConfig.autoSnipe = s; saveConfig()
+		end)
+
+		local SPL = Instance.new("TextLabel"); SPL.Name = "SizePct"; SPL.Size = UDim2.new(1, -28, 0, 14); SPL.Position = UDim2.fromOffset(14, 170); SPL.BackgroundTransparency = 1
+		local function dPct(s) return math.clamp(math.floor(((s - 0.3) / (1.2 - 0.3)) * 100 + 0.5), 0, 100) end
+		SPL.Text = "Taille HUD : " .. dPct(savedConfig.uiScale or 1.0) .. "%"
+		SPL.TextSize = 10; SPL.TextColor3 = COLORS.AccentSoft; SPL.Font = Enum.Font.GothamBold; SPL.TextXAlignment = Enum.TextXAlignment.Center; SPL.ZIndex = 6; SPL.Parent = Settings
+		registerThemed(SPL, "TextColor3", "accentSoft")
+
+		local SlBg = Instance.new("Frame"); SlBg.Name = "SizeSliderBg"; SlBg.Size = UDim2.new(1, -32, 0, 12); SlBg.Position = UDim2.fromOffset(16, 187); SlBg.BackgroundColor3 = COLORS.Control; SlBg.BorderSizePixel = 0; SlBg.ZIndex = 6; SlBg.Parent = Settings; addCorner(SlBg, 6)
+		local sRel = math.clamp(((savedConfig.uiScale or 1.0) - 0.3) / (1.2 - 0.3), 0, 1)
+		local SlF = Instance.new("Frame"); SlF.Name = "Fill"; SlF.Size = UDim2.new(sRel, 0, 1, 0); SlF.BackgroundColor3 = COLORS.Accent; SlF.BorderSizePixel = 0; SlF.ZIndex = 7; SlF.Parent = SlBg; addCorner(SlF, 6)
+		registerThemed(SlF, "BackgroundColor3", "accent")
+		local SlK = Instance.new("Frame"); SlK.Name = "Knob"; SlK.Size = UDim2.fromOffset(16, 16); SlK.AnchorPoint = Vector2.new(0.5, 0.5); SlK.Position = UDim2.new(sRel, 0, 0.5, 0); SlK.BackgroundColor3 = COLORS.White; SlK.BorderSizePixel = 0; SlK.ZIndex = 8; SlK.Parent = SlBg; addCorner(SlK, 8)
+		local SlH = Instance.new("TextButton"); SlH.Name = "SliderHit"; SlH.Size = UDim2.new(1, 0, 0, 28); SlH.Position = UDim2.new(0, 0, 0.5, -14); SlH.BackgroundTransparency = 1; SlH.Text = ""; SlH.AutoButtonColor = false; SlH.ZIndex = 9; SlH.Parent = SlBg
+
+		local sD, drX, drW = false, 0, 1
+		local function aS(px)
+			local rel = math.clamp((px - drX) / drW, 0, 1)
+			rel = math.floor(rel * 20 + 0.5) / 20
+			local ns = 0.3 + rel * (1.2 - 0.3); ns = math.floor(ns * 100 + 0.5) / 100
+			WindowScale.Scale = ns
+			SlF.Size = UDim2.new(rel, 0, 1, 0); SlK.Position = UDim2.new(rel, 0, 0.5, 0)
+			SPL.Text = "Taille HUD : " .. dPct(ns) .. "%"
+			savedConfig.uiScale = ns; saveConfig()
+		end
+		trackConn(SlH.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				sD = true; drX = SlBg.AbsolutePosition.X; drW = SlBg.AbsoluteSize.X; aS(i.Position.X)
+			end
+		end))
+		trackConn(UserInputService.InputChanged:Connect(function(i)
+			if sD and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then aS(i.Position.X) end
+		end))
+		trackConn(UserInputService.InputEnded:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then sD = false end
+		end))
+
+		local VC = Instance.new("TextLabel"); VC.Size = UDim2.new(1, -28, 0, 16); VC.Position = UDim2.fromOffset(14, 204); VC.BackgroundTransparency = 1; VC.Text = "VISUAL"; VC.TextSize = 10; VC.TextColor3 = COLORS.AccentSoft; VC.Font = Enum.Font.GothamBlack; VC.TextXAlignment = Enum.TextXAlignment.Left; VC.ZIndex = 6; VC.Parent = Settings
+		registerThemed(VC, "TextColor3", "accentSoft")
+
+		mVT(223, "FPS Boost", "FPSBoost", function(s) if _G.FPSBoostPanel then _G.FPSBoostPanel.set(s) end end)
+		mVT(251, "Block Events", "AntiLag", function(s)
+			trackLoop(task.spawn(function()
+				if cleanedUp then return end
+				local ok, msg
+				if s then
+					local tool = _G and _G.__BrainrotEventTool
+					if tool and type(tool.origExecute) == "function" then
+						local EC
+						pcall(function()
+							local c = ReplicatedStorage:FindFirstChild("Controllers", true)
+							c = c and c:FindFirstChild("EventController", true)
+							if c then local r, m = pcall(require, c); if r and type(m) == "table" then EC = m end end
+						end)
+						if EC then
+							for k, ev in pairs(EC.Events or {}) do
+								if type(ev) == "table" and rawget(ev, "Active") then
+									local r = type(EC.Cancel) == "function" and pcall(function() EC:Cancel(k) end)
+									if not r then rawset(ev, "Active", false); rawset(ev, "__started", false) end
+								end
+							end
+							EC.Execute = function() return false end
+							tool.blocked = true
+							ok = true; msg = "events bloques"
+						end
+					end
+					if not ok and type(env.TracedBlockEvents) == "function" then
+						local r, e = pcall(env.TracedBlockEvents)
+						ok = r; msg = tostring(e)
+					end
+					if not ok then msg = "Traced non charge" end
+				else
+					local tool = _G and _G.__BrainrotEventTool
+					if tool and type(tool.origExecute) == "function" then
+						pcall(function()
+							local c = ReplicatedStorage:FindFirstChild("Controllers", true)
+							c = c and c:FindFirstChild("EventController", true)
+							if c then
+								local r, m = pcall(require, c)
+								if r and type(m) == "table" then m.Execute = tool.origExecute; tool.blocked = false end
+							end
+						end)
+						ok = true; msg = "events debloques"
+					elseif type(env.TracedUnblockEvents) == "function" then
+						local r, e = pcall(env.TracedUnblockEvents)
+						ok = r; msg = tostring(e)
+					end
+				end
+				if ok then setConsole((s and "🔒 " or "🔓 ") .. "Block Events: " .. (msg or "ok"), COLORS.Green)
+				else setConsole("❌ Block Events: " .. (msg or "err"), COLORS.Red) end
+			end))
+		end)
+		mVT(279, "No Animation BR", "RemoveAnimation", function(s) if _G.setRemoveAnimation then _G.setRemoveAnimation(s) end end)
+		mVT(307, "Unwalk", "Unwalk", function(s) if _G.setUnwalk then _G.setUnwalk(s) end end)
+
+		makeClearButton(Settings, UDim2.fromOffset(14, 342), 296)
+	end
+
+	createMainSettings = function()
+		activeToggleRefs = {}
+		for _, c in ipairs(Settings:GetChildren()) do c:Destroy() end
+		Settings.Position = UDim2.fromOffset(0, 220); Settings.Size = UDim2.new(1, 0, 0, 225)
+
+		local CW, CH, G, LX = 145, 44, 6, 14
+		local RX = LX + CW + G
+		local function mC(n, pos, sz)
+			local c = Instance.new("Frame"); c.Name = n; c.Position = pos; c.Size = sz; c.BackgroundColor3 = COLORS.Row; c.BackgroundTransparency = 0.25; c.BorderSizePixel = 0; c.ZIndex = 3; c.Parent = Settings; addCorner(c, 10)
+			local st = addStroke(c, COLORS.Accent, 1, 0.6)
+			registerThemed(st, "Color", "accent")
+			return c
+		end
+
+		local toggleBtns = {}
+		local function mSB(p, en, cn, oT)
+			p.Active = true; featureStates[cn] = en
+			local st = en
+			local b = Instance.new("TextButton"); b.Name = "State"; b.Size = UDim2.fromOffset(44, 22); b.Position = UDim2.new(1, -52, 0.5, -11); b.BackgroundColor3 = en and COLORS.Accent or COLORS.Control; b.BorderSizePixel = 0; b.AutoButtonColor = false; b.Text = en and "ON" or "OFF"; b.TextSize = 9; b.TextColor3 = COLORS.White; b.Font = Enum.Font.GothamBlack; b.ZIndex = 4; b.Parent = p; addCorner(b, 7)
+			activeToggleRefs[#activeToggleRefs + 1] = { btn = b, isOn = function() return st end }
+			local function setVisual(v)
+				st = v; featureStates[cn] = v; b.Text = v and "ON" or "OFF"; b.BackgroundColor3 = v and COLORS.Accent or COLORS.Control; b.TextColor3 = v and COLORS.White or COLORS.Dim
+			end
+			local function ts()
+				setVisual(not st); aCS(cn, st)
+				if oT then oT(st) end
+			end
+			toggleBtns[cn] = { setVisual = setVisual }
+			trackConn(b.MouseButton1Click:Connect(ts))
+			trackConn(p.InputBegan:Connect(function(i)
+				if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+					local pt = i.Position; local bp = b.AbsolutePosition; local bs = b.AbsoluteSize
+					if not (pt.X >= bp.X and pt.X <= bp.X + bs.X and pt.Y >= bp.Y and pt.Y <= bp.Y + bs.Y) then ts() end
+				end
+			end))
+		end
+
+		local Sc = mC("SniperToggle", UDim2.fromOffset(LX, 0), UDim2.fromOffset(CW, CH))
+		makeLabel(Sc, "Title", "Auto code", UDim2.new(1, -60, 1, 0), UDim2.fromOffset(10, 0), 11, COLORS.White, Enum.Font.GothamBold).ZIndex = 4
+		mSB(Sc, _enabled, "Auto code", function(s)
+			_enabled = s; savedConfig.codeSniper = s; saveConfig()
+			if s and riddleState.enabled then
+				riddleState.enabled = false; _riddleSolver = false; savedConfig.riddleSolver = false; saveConfig()
+				if toggleBtns["IA RIDDLE"] then toggleBtns["IA RIDDLE"].setVisual(false) end
+				setConsole("🔀 AI Riddle desactive (Auto code ON)", COLORS.Dim)
+			elseif not s and clearAceCapture then
+				clearAceCapture()
+			end
+			_lastStatusMsg = nil
+		end)
+
+		local Ac = mC("AutoSubmit", UDim2.fromOffset(RX, 0), UDim2.fromOffset(CW, CH))
+		makeLabel(Ac, "Title", "Auto submit", UDim2.new(1, -60, 1, 0), UDim2.fromOffset(10, 0), 11, COLORS.White, Enum.Font.GothamBold).ZIndex = 4
+		mSB(Ac, _autoAccept, "Auto submit", function(s) _autoAccept = s; savedConfig.autoSubmit = s; saveConfig() end)
+
+		local R2 = CH + G
+		local Dc = mC("SubmitAfter", UDim2.fromOffset(LX, R2), UDim2.fromOffset(CW, CH))
+		makeLabel(Dc, "Title", "SUBMIT AFTER", UDim2.new(1, -16, 0, 13), UDim2.fromOffset(10, 3), 8, COLORS.Dim, Enum.Font.GothamBold).ZIndex = 4
+		local CS = Instance.new("Frame"); CS.Name = "Counter"; CS.Size = UDim2.new(1, -16, 0, 22); CS.Position = UDim2.fromOffset(8, 18); CS.BackgroundColor3 = COLORS.Window; CS.BorderSizePixel = 0; CS.ZIndex = 4; CS.Parent = Dc; addCorner(CS, 6)
+		local Mi = Instance.new("TextButton"); Mi.Size = UDim2.fromOffset(24, 18); Mi.Position = UDim2.fromOffset(2, 2); Mi.BackgroundColor3 = COLORS.Control; Mi.BorderSizePixel = 0; Mi.AutoButtonColor = false; Mi.Text = "-"; Mi.TextSize = 14; Mi.TextColor3 = COLORS.White; Mi.Font = Enum.Font.GothamBold; Mi.ZIndex = 5; Mi.Parent = CS; addCorner(Mi, 5)
+		local Co = makeLabel(CS, "Count", tostring(_submitAfter), UDim2.new(1, -52, 1, 0), UDim2.fromOffset(26, 0), 12, COLORS.White, Enum.Font.GothamBlack); Co.TextXAlignment = Enum.TextXAlignment.Center; Co.ZIndex = 5
+		local Pl = Instance.new("TextButton"); Pl.Size = UDim2.fromOffset(24, 18); Pl.Position = UDim2.new(1, -26, 0, 2); Pl.BackgroundColor3 = COLORS.Control; Pl.BorderSizePixel = 0; Pl.AutoButtonColor = false; Pl.Text = "+"; Pl.TextSize = 14; Pl.TextColor3 = COLORS.White; Pl.Font = Enum.Font.GothamBold; Pl.ZIndex = 5; Pl.Parent = CS; addCorner(Pl, 5)
+		trackConn(Mi.MouseButton1Click:Connect(function() _submitAfter = math.max(1, _submitAfter - 1); Co.Text = tostring(_submitAfter); savedConfig.submitAfter = _submitAfter; saveConfig() end))
+		trackConn(Pl.MouseButton1Click:Connect(function() _submitAfter = _submitAfter + 1; Co.Text = tostring(_submitAfter); savedConfig.submitAfter = _submitAfter; saveConfig() end))
+
+		local Rc = mC("RetypeInvalid", UDim2.fromOffset(RX, R2), UDim2.fromOffset(CW, CH))
+		makeLabel(Rc, "Title", "Retype invalid", UDim2.new(1, -60, 1, 0), UDim2.fromOffset(10, 0), 10, COLORS.White, Enum.Font.GothamBold).ZIndex = 4
+		mSB(Rc, _retypeInvalid, "Retype invalid", function(s) _retypeInvalid = s; savedConfig.retypeInvalid = s; saveConfig() end)
+
+		local R3 = 2 * (CH + G)
+		local Ri = mC("RiddleToggle", UDim2.fromOffset(LX, R3), UDim2.fromOffset(CW * 2 + G, CH))
+		makeLabel(Ri, "Title", "AI RIDDLE SOLVER", UDim2.new(1, -66, 1, 0), UDim2.fromOffset(12, 0), 11, COLORS.White, Enum.Font.GothamBlack).ZIndex = 4
+		mSB(Ri, _riddleSolver, "IA RIDDLE", function(s)
+			_riddleSolver = s; savedConfig.riddleSolver = s; riddleState.enabled = s; saveConfig()
+			if s and _enabled then
+				_enabled = false; savedConfig.codeSniper = false; saveConfig()
+				if clearAceCapture then clearAceCapture() end
+				if toggleBtns["Auto code"] then toggleBtns["Auto code"].setVisual(false) end
+				setConsole("🔀 Auto code desactive (AI Riddle ON)", COLORS.Dim)
+			end
+		end)
+
+		makeClearButton(Settings, UDim2.fromOffset(14, 192), 296)
+	end
+
+	trackConn(SB.MouseButton1Click:Connect(function()
+		if activeTab == "SETTINGS" then
+			activeTab = "MAIN"; Console.Visible = true; SC.Visible = true; createMainSettings()
+		else
+			activeTab = "SETTINGS"; Console.Visible = false; SC.Visible = false; showUISettings()
+		end
+	end))
+
+	local function showMenuPanel()
+		activeToggleRefs = {}
+		for _, c in ipairs(Settings:GetChildren()) do c:Destroy() end
+		Settings.Position = UDim2.fromOffset(0, 4); Settings.Size = UDim2.new(1, 0, 0, 440)
+		local BB = Instance.new("TextButton"); BB.Name = "BackButton"; BB.Size = UDim2.fromOffset(26, 26); BB.Position = UDim2.fromOffset(14, 4); BB.BackgroundColor3 = COLORS.Control; BB.BorderSizePixel = 0; BB.AutoButtonColor = false; BB.Text = "←"; BB.TextSize = 14; BB.TextColor3 = COLORS.White; BB.Font = Enum.Font.GothamBold; BB.ZIndex = 5; BB.Parent = Settings; addCorner(BB, 8); addStroke(BB, COLORS.Accent, 1, 0.5); hoverBtn(BB, COLORS.Control, COLORS.Accent)
+		trackConn(BB.MouseButton1Click:Connect(function() activeTab = "MAIN"; Console.Visible = true; SC.Visible = true; createMainSettings() end))
+
+		local AL = Instance.new("TextLabel"); AL.Size = UDim2.new(1, -90, 0, 26); AL.Position = UDim2.fromOffset(45, 4); AL.BackgroundTransparency = 1; AL.Text = "ADMIN ABUSE HELPER"; AL.TextSize = 12; AL.TextColor3 = COLORS.White; AL.Font = Enum.Font.GothamBlack; AL.TextXAlignment = Enum.TextXAlignment.Center; AL.ZIndex = 5; AL.Parent = Settings
+
+		local km = { adminAnchor = "Anchor", adminInstantBuy = "InstantBuy", adminAutoBuy = "AutoBuy" }
+		local function mAT2(yPos, title, desc, tn)
+			local rk = km[tn]
+			local OF = Instance.new("Frame"); OF.Size = UDim2.new(1, -28, 0, 48); OF.Position = UDim2.fromOffset(14, yPos); OF.BackgroundColor3 = COLORS.Row; OF.BackgroundTransparency = 0.25; OF.BorderSizePixel = 0; OF.ZIndex = 5; OF.Parent = Settings; addCorner(OF, 10)
+			local st = addStroke(OF, COLORS.Accent, 1, 0.55)
+			registerThemed(st, "Color", "accent")
+			local TT = Instance.new("TextLabel"); TT.Size = UDim2.new(1, -85, 0, 18); TT.Position = UDim2.fromOffset(12, 6); TT.BackgroundTransparency = 1; TT.Font = Enum.Font.GothamBold; TT.Text = title; TT.TextSize = 11; TT.TextColor3 = COLORS.White; TT.TextXAlignment = Enum.TextXAlignment.Left; TT.ZIndex = 6; TT.Parent = OF
+			local DT = Instance.new("TextLabel"); DT.Size = UDim2.new(1, -85, 0, 14); DT.Position = UDim2.fromOffset(12, 25); DT.BackgroundTransparency = 1; DT.Font = Enum.Font.Gotham; DT.Text = desc; DT.TextSize = 9; DT.TextColor3 = COLORS.Dim; DT.TextXAlignment = Enum.TextXAlignment.Left; DT.ZIndex = 6; DT.Parent = OF
+			local on = TogglesAdmin[rk] and true or false
+			local TB = Instance.new("TextButton"); TB.Size = UDim2.fromOffset(54, 24); TB.Position = UDim2.new(1, -66, 0.5, -12); TB.BackgroundColor3 = on and COLORS.Accent or COLORS.Control; TB.BorderSizePixel = 0; TB.AutoButtonColor = false; TB.Text = on and "ON" or "OFF"; TB.TextSize = 9; TB.TextColor3 = COLORS.White; TB.Font = Enum.Font.GothamBlack; TB.ZIndex = 6; TB.Parent = OF; addCorner(TB, 7)
+			activeToggleRefs[#activeToggleRefs + 1] = { btn = TB, isOn = function() return on end }
+			trackConn(TB.MouseButton1Click:Connect(function()
+				on = not on; TogglesAdmin[rk] = on; savedConfig[tn] = on; saveConfig()
+				TB.Text = on and "ON" or "OFF"; TB.BackgroundColor3 = on and COLORS.Accent or COLORS.Control
+				if rk == "InstantBuy" and on then pcall(applyInstantBuy) end
+				aCS(title, on)
+			end))
+		end
+		mAT2(42, "Anchor Character", "Freeze your character", "adminAnchor")
+		mAT2(98, "Instant Buy", "Buy items instantly", "adminInstantBuy")
+		mAT2(154, "Auto Buy", "Auto buy nearby", "adminAutoBuy")
+	end
+
+	trackConn(MB.MouseButton1Click:Connect(function()
+		if activeTab == "AA" then
+			activeTab = "MAIN"; Console.Visible = true; SC.Visible = true; createMainSettings()
+		else
+			activeTab = "AA"; Console.Visible = false; SC.Visible = false; showMenuPanel()
+		end
+	end))
+
+	createMainSettings()
+
+	setStatus = function(msg, col)
+		if cleanedUp or not CO then return end
+		if not _enabled then return end
+		if msg == _lastStatusMsg then return end
+		_lastStatusMsg = msg
+		setConsole(msg, col)
+	end
+
+	flashCode = function(code, col)
+		if cleanedUp or not code or code == "" or code == "—" then return end
+		_lastDetectedCode = code
+		lastDispatchTime = tick() * 1000
+		if LCL then LCL.Text = code end
+		setStatus("[code] -> " .. tostring(code), col or COLORS.White)
+	end
+
+	clearAceCapture = function() _capturedParts = {} end
+
+	local function isBOpen(b)
+		if not b or not b.Parent then return false end
+		local c = b
+		while c do
+			if c:IsA("GuiObject") and c.Visible == false then return false end
+			if c:IsA("ScreenGui") and c.Enabled == false then return false end
+			c = c.Parent
+		end
+		return true
+	end
+
+	rememberPendingSubmission = function(b, c)
+		_pendingRejectedText = c; _pendingRejectedBox = b; _pendingRejectedUntil = os.clock() + 3.5; _pendingRejectedToken = _pendingRejectedToken + 1
+	end
+
+	clearPendingSubmission = function()
+		_pendingRejectedText = nil; _pendingRejectedBox = nil; _pendingRejectedUntil = 0; _pendingRejectedToken = _pendingRejectedToken + 1
+	end
+
+	handleRedemptionFeedback = function(text, fo)
+		if cleanedUp or not _retypeInvalid or not _pendingRejectedText then return end
+		if os.clock() > _pendingRejectedUntil then clearPendingSubmission(); return end
+		if fo and fo:IsDescendantOf(GUI) then return end
+		local l = tostring(text or ""):lower()
+		local rej = l:find("invalid code", 1, true) or l:find("code is invalid", 1, true) or l:find("expired", 1, true) or l:find("already redeemed", 1, true) or l:find("already used", 1, true) or l:find("doesn't exist", 1, true) or l:find("does not exist", 1, true) or l:find("not found", 1, true) or l:find("rejected", 1, true)
+		if not rej then return end
+		local pt = _pendingRejectedText; local pb = _pendingRejectedBox
+		clearPendingSubmission()
+		if pb and pb.Parent and isBOpen(pb) and pt and pt ~= "" then
+			pcall(function() pb.Text = pt end)
+			setStatus("Invalid - repasted: " .. pt, COLORS.Text)
+			flashCode(pt, COLORS.Red)
+		end
+	end
+
+	appendToBox = function(text)
+		if cleanedUp or not text or text == "" or not _enabled then return end
+
+		if _retypeInvalid and #_lastSubmittedParts > 0 then
+			local retryParts = {}
+			for _, p in ipairs(_lastSubmittedParts) do retryParts[#retryParts + 1] = p end
+			retryParts[#retryParts + 1] = text
+			local retryCode = table.concat(retryParts)
+			if #retryParts > _submitAfter + 1 then
+				_lastSubmittedParts = {}; _capturedParts = {}
+				setStatus("🔄 Reset apres " .. (#retryParts) .. " mots", COLORS.Dim)
+				return
+			end
+			_lastSubmittedParts = retryParts
+			_capturedParts = {}
+			setStatus("🔄 Retry +" .. #retryParts .. " mots: " .. retryCode, COLORS.Text)
+			flashCode(retryCode, COLORS.Text)
+			ZolraxOverlayFX.SetTopProgress(retryCode, #retryParts, _submitAfter)
+			if _autoAccept then
+				local ok, smsg = typeAndSubmitCode(retryCode)
+				if ok then
+					setStatus("✅ Sent: " .. retryCode, COLORS.Green)
+					ZolraxOverlayFX.SetTopStatus("CODE SENT : " .. retryCode, true)
+				else
+					setStatus("❌ Failed: " .. tostring(smsg), COLORS.Red)
+					ZolraxOverlayFX.SetTopStatus("CODE FAILED : " .. tostring(smsg), false)
+				end
+			end
+			return
+		end
+
+		_capturedParts[#_capturedParts + 1] = text
+		if #_capturedParts == 1 then _detectTime = tick() end
+		local cc = table.concat(_capturedParts)
+		local cnt = #_capturedParts
+
+		local box = aceCodeBox()
+		if box then
+			_writingToBox = true; box.Text = cc; _writingToBox = false
+		end
+
+		setStatus("Captured " .. tostring(cnt) .. " of " .. tostring(_submitAfter) .. " words", COLORS.Green)
+		flashCode(cc, COLORS.Green)
+		ZolraxOverlayFX.SetTopProgress(cc, cnt, _submitAfter)
+
+		if cnt >= _submitAfter then
+			_lastSubmittedParts = {}
+			for _, p in ipairs(_capturedParts) do _lastSubmittedParts[#_lastSubmittedParts + 1] = p end
+			_capturedParts = {}
+			if _autoAccept then
+				local dispatchMs = math.floor((tick() - _detectTime) * 1000)
+				if LBL then LBL.Text = tostring(dispatchMs) .. "ms" end
+				local ok, smsg = typeAndSubmitCode(cc)
+				if ok then
+					setStatus("✅ Sent: " .. cc .. " (" .. dispatchMs .. "ms)", COLORS.Green)
+					ZolraxOverlayFX.SetTopStatus("CODE SENT : " .. cc, true)
+				else
+					setStatus("❌ Failed: " .. tostring(smsg), COLORS.Red)
+					ZolraxOverlayFX.SetTopStatus("CODE FAILED : " .. tostring(smsg), false)
+				end
+			end
+		end
+	end
+
+	local function wRF(o)
+		if not (o:IsA("TextLabel") or o:IsA("TextButton")) then return end
+		handleRedemptionFeedback(o.Text or "", o)
+		trackConn(o:GetPropertyChangedSignal("Text"):Connect(function() handleRedemptionFeedback(o.Text or "", o) end))
+	end
+	trackLoop(task.spawn(function()
+		local ok, desc = pcall(function() return playerGui:GetDescendants() end)
+		if not ok or type(desc) ~= "table" then return end
+		for i, o in ipairs(desc) do
+			if cleanedUp then break end
+			pcall(wRF, o)
+			if i % 300 == 0 then task.wait() end
+		end
+	end))
+	trackConn(playerGui.DescendantAdded:Connect(function(o)
+		if cleanedUp then return end
+		task.wait(0.04)
+		if not cleanedUp then wRF(o) end
+	end))
+
+	local function aRF(fn)
+		if not getupvalues then return {} end
+		local ok, vs = pcall(getupvalues, fn)
+		local r = {}
+		if ok and type(vs) == "table" then
+			for _, v in pairs(vs) do
+				if typeof(v) == "Instance" and (v:IsA("RemoteEvent") or v:IsA("RemoteFunction") or v:IsA("UnreliableRemoteEvent")) and (not Net or v.Parent == Net) then
+					table.insert(r, v)
+				end
+			end
+		end
+		return r
+	end
+
+	local function rANR()
+		local controllers = ReplicatedStorage:FindFirstChild("Controllers")
+		local notifCtrl = controllers and controllers:FindFirstChild("NotificationController", true)
+		if notifCtrl then
+			local ok, c = pcall(require, notifCtrl)
+			if ok and type(c) == "table" and type(c.Start) == "function" then
+				local remotes = aRF(c.Start)
+				if remotes[1] then return remotes[1] end
+			end
+		end
+		if Net then
+			for _, child in ipairs(Net:GetDescendants()) do
+				if child:IsA("RemoteEvent") or child:IsA("UnreliableRemoteEvent") then
+					local lower = child.Name:lower()
+					if lower:find("notif") or lower:find("announce") or lower:find("code") or lower:find("riddle") then
+						return child
+					end
+				end
+			end
+		end
+		return nil
+	end
+
+	local AP = { Top = true, Bottom = true, Center = true, Middle = true, Left = true, Right = true, TopRight = true, TopLeft = true, BottomRight = true, BottomLeft = true }
+	local function iAA(...)
+		local a = table.pack(...)
+		if a.n == 0 or typeof(a[1]) ~= "string" then return false end
+		for i = 2, a.n do
+			local v = a[i]
+			if typeof(v) == "string" and (v:find("Sounds%.") or v:find("rbxassetid") or AP[v]) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function aAC(c)
+		if ACE_CASE_MODE == "UPPER" then return c:upper()
+		elseif ACE_CASE_MODE == "lower" then return c:lower() end
+		return c
+	end
+
+	local function aTK(t)
+		local w = {}
+		for word in t:gmatch("[%w_]+") do w[#w + 1] = word end
+		return w
+	end
+
+	local aceCollectBuffer = {}
+	local function oAA(...)
+		if cleanedUp then return end
+		local text = trim(stripRich(tostring((...) or "")))
+		if text == "" or text:find("%s") then return end
+		for _, w in ipairs(aTK(text)) do aceCollectBuffer[#aceCollectBuffer + 1] = w end
+		while #aceCollectBuffer >= 1 do
+			local word = aceCollectBuffer[1]
+			table.remove(aceCollectBuffer, 1)
+			local cap = aAC(word)
+			if cap ~= "" and not _seen[cap] then
+				_seen[cap] = true
+				task.delay(1.25, function() if not cleanedUp then _seen[cap] = nil end end)
+				appendToBox(cap)
+			end
+		end
+	end
+
+	local rLT = ""
+	local function hRA(raw)
+		if cleanedUp or not riddleState.enabled then return end
+		local text = trim(stripRich(tostring(raw or "")))
+		if text == "" or text == rLT or #text < 2 then return end
+		rLT = text
+		local qStart = tick()
+		setConsole("[riddle] Q: " .. text:sub(1, 60), COLORS.White)
+		trackLoop(task.spawn(function()
+			if cleanedUp then return end
+			local answers
+			if riddleState.secureAnswer then
+				answers = solveRiddleMulti(text, function(m) setConsole("[riddle] " .. tostring(m), COLORS.Amber) end)
+			else
+				local s = solveRiddle(text, function(m) setConsole("[riddle] " .. tostring(m), COLORS.Amber) end)
+				if s then answers = { s } end
+			end
+			if cleanedUp then return end
+			if answers and #answers > 0 then
+				local p = answers[1]
+				if LCL then LCL.Text = tostring(p) end
+				local ms = math.floor((tick() - qStart) * 1000)
+				if LBL then LBL.Text = tostring(ms) .. "ms" end
+				setConsole("[riddle] → " .. tostring(p) .. " (" .. ms .. "ms)", COLORS.Green)
+				if riddleState.autoRedeem then
+					for i, ans in ipairs(answers) do
+						if cleanedUp then break end
+						local ok, msg = typeAndSubmitCode(ans)
+						local pfx = (#answers > 1) and ("(" .. i .. "/" .. #answers .. ") ") or ""
+						if ok then setConsole("✅ " .. pfx .. "riddle: " .. ans, COLORS.Green)
+						else setConsole("❌ " .. pfx .. "riddle fail: " .. tostring(msg), COLORS.Red) end
+						if i < #answers then task.wait(0.7) end
+					end
+				end
+			else
+				setConsole("[riddle] ✗ no answer", COLORS.Red)
+			end
+		end))
+	end
+
+	local _recentSpawnedBrainrots = {}
+	local function markBrainrotSpawned(name)
+		local clean = trim(tostring(name or "")):gsub("!+$", "")
+		if clean == "" then return end
+		_recentSpawnedBrainrots[clean:lower()] = os.clock() + 12.0
+		ZolraxOverlayFX.ShowBrainrotSpawn(clean)
+	end
+
+	local function hasRecentSpawnedBrainrot(name)
+		local clean = trim(tostring(name or "")):lower()
+		if clean == "" then return false end
+		local exp = _recentSpawnedBrainrots[clean]
+		if exp and os.clock() <= exp then
+			return true
+		end
+		return false
+	end
+
+	local function extractSpawnedBrainrot(rawText)
+		local s = trim(stripRich(tostring(rawText or "")))
+		if s == "" then return nil end
+		local low = s:lower()
+		if low:find("code") and low:find("redeem") then return nil end
+
+		local matched = s:match("[Gg][Gg]%s+[Uu]%s+got%s+([^\r\n!]+)")
+			or s:match("[Gg][Gg]%s+[Yy][Oo][Uu]%s+got%s+([^\r\n!]+)")
+			or s:match("[Yy][Oo][Uu]%s+got%s+([^\r\n!]+)")
+			or s:match("^[Aa]%s+([^\r\n!]+)%s+[Hh][Aa][Ss]%s+[Ss][Pp][Aa][Ww][Nn][Ee][Dd]!?$")
+			or s:match("^(.+)%s+[Ss][Pp][Aa][Ww][Nn][Ee][Dd]!?$")
+			or s:match("([%w%s%-']+)[Ss][Pp][Aa][Ww][Nn][Ee][Dd]!")
+		if matched then
+			local cleaned = trim(matched):gsub("^the%s+", ""):gsub("^a%s+", ""):gsub("^an%s+", "")
+			if cleaned ~= "" then
+				return cleaned
+			end
+		end
+		return nil
+	end
+
+	local function checkGotSpawnedBrainrot(rawText)
+		local s = trim(stripRich(tostring(rawText or "")))
+		if s == "" then return false end
+		local low = s:lower()
+		local gotCandidate = s:match("[Gg][Gg]%s+[Uu]%s+got%s+([^\r\n!]+)")
+			or s:match("[Gg][Gg]%s+[Yy][Oo][Uu]%s+got%s+([^\r\n!]+)")
+			or s:match("[Yy][Oo][Uu]%s+got%s+([^\r\n!]+)")
+		if gotCandidate then
+			local cleaned = trim(gotCandidate):gsub("^the%s+", ""):gsub("^a%s+", ""):gsub("^an%s+", "")
+			if cleaned ~= "" and (hasRecentSpawnedBrainrot(cleaned) or low:find("gg") or low:find("spawn")) then
+				ZolraxOverlayFX.ShowBrainrotSpawn(cleaned)
+				return true
+			end
+		end
+		return false
+	end
+
+	local function processIncomingText(rt, ...)
+		if cleanedUp then return end
+		if not checkGotSpawnedBrainrot(rt) then
+			local spawnedName = extractSpawnedBrainrot(rt)
+			if spawnedName then
+				markBrainrotSpawned(spawnedName)
+			end
+		end
+		if _autoSnipeEnabled and not _enabled then
+			if rt:lower():find("code") then
+				local detected = extractCodeAfterTrigger(rt)
+				if detected ~= nil then
+					_enabled = true
+					savedConfig.codeSniper = true
+					saveConfig()
+					featureStates["Auto code"] = true
+					_capturedParts = {}
+					_lastSubmittedParts = {}
+					setConsole("🔒 auto snipe lock in bro !", COLORS.Green)
+					if detected ~= "" then
+						task.defer(function() if not cleanedUp then pcall(oAA, detected) end end)
+					end
+				end
+			end
+		end
+		if riddleState.enabled then pcall(hRA, rt) end
+		if iAA(...) and _enabled then
+			pcall(oAA, ...)
+		elseif _enabled and #rt > 0 and not rt:find("%s") and #rt <= 24 and rt:match("^[%w_]+$") then
+			pcall(oAA, rt)
+		end
+	end
+
+	local aLC
+	local function bindNotificationListener()
+		if env.ZolraxNotifyConnection then
+			pcall(function() env.ZolraxNotifyConnection:Disconnect() end)
+		end
+		if env.MounHubNotifyConnection then
+			pcall(function() env.MounHubNotifyConnection:Disconnect() end)
+		end
+
+		trackLoop(task.spawn(function()
+			local aNR
+			for _ = 1, 20 do
+				if cleanedUp then return end
+				aNR = rANR()
+				if aNR then break end
+				task.wait(0.5)
+			end
+			if cleanedUp then return end
+
+			if aNR then
+				aLC = trackConn(aNR.OnClientEvent:Connect(function(...)
+					if cleanedUp then return end
+					local rt = stripRich(tostring((...) or ""))
+					processIncomingText(rt, ...)
+				end))
+				env.ZolraxNotifyConnection = aLC
+				setConsole("🔗 Hook actif: " .. tostring(aNR.Name), COLORS.Green)
+			else
+				setConsole("⚠️ NotificationController introuvable, fallback UI actif", COLORS.Amber)
+			end
+		end))
+
+		local function hookUiLabel(lbl)
+			if cleanedUp or not (lbl:IsA("TextLabel") or lbl:IsA("TextButton")) then return end
+			if isOurGui(lbl) then return end
+			local function evalLabel()
+				if cleanedUp then return end
+				local txt = trim(stripRich(lbl.Text or ""))
+				if txt == "" then return end
+				local low = txt:lower()
+				if low:find("spawned") or low:find("you got") or low:find("u got") then
+					processIncomingText(txt, txt)
+					return
+				end
+				local pname = (lbl.Parent and lbl.Parent.Name or ""):lower()
+				local lname = lbl.Name:lower()
+				if pname:find("notif") or lname:find("notif") or pname:find("announce") or lname:find("announce") or pname:find("prompt") then
+					processIncomingText(txt, txt)
+				end
+			end
+			evalLabel()
+			trackConn(lbl:GetPropertyChangedSignal("Text"):Connect(evalLabel))
+		end
+
+		trackLoop(task.spawn(function()
+			local ok, desc = pcall(function() return playerGui:GetDescendants() end)
+			if not ok or type(desc) ~= "table" then return end
+			for i, d in ipairs(desc) do
+				if cleanedUp then break end
+				pcall(hookUiLabel, d)
+				if i % 300 == 0 then task.wait() end
+			end
+		end))
+		trackConn(playerGui.DescendantAdded:Connect(function(d)
+			if cleanedUp then return end
+			task.defer(hookUiLabel, d)
+		end))
+	end
+
+	bindNotificationListener()
+
+	local function cleanupAll()
+		if cleanedUp then return end
+		cleanedUp = true
+		HelperState.autoGift = false
+		HelperState.moveToGift = false
+		pcall(function() if _G.FPSBoostPanel then _G.FPSBoostPanel.set(false) end end)
+		pcall(function() if _G.setAntiLag then _G.setAntiLag(false) end end)
+		pcall(function() if _G.RemoveAnimationPanel then _G.RemoveAnimationPanel.set(false) end end)
+		pcall(function() if _G.UnwalkPanel then _G.UnwalkPanel.set(false) end end)
+		pcall(cleanupGiftModule)
+		pcall(ZolraxOverlayFX.Destroy)
+		for _, conn in ipairs(activeConnections) do
+			pcall(function() conn:Disconnect() end)
+		end
+		activeConnections = {}
+		for _, th in ipairs(activeLoops) do
+			pcall(task.cancel, th)
+		end
+		activeLoops = {}
+		if env.ZolraxNotifyConnection then pcall(function() env.ZolraxNotifyConnection:Disconnect() end); env.ZolraxNotifyConnection = nil end
+		if env.MounHubNotifyConnection then pcall(function() env.MounHubNotifyConnection:Disconnect() end); env.MounHubNotifyConnection = nil end
+		StopAutoBuy()
+		if GUI then pcall(function() GUI:Destroy() end) end
+		if FloatGui then pcall(function() FloatGui:Destroy() end) end
+	end
+
+	env.StopZolraxAutoCode = cleanupAll
+	env.StopAura = cleanupAll
+
+	task.defer(function()
+		if cleanedUp then return end
+		if savedConfig.FPSBoost and _G.FPSBoostPanel then _G.FPSBoostPanel.set(true) end
+		if savedConfig.AntiLag and _G.setAntiLag then _G.setAntiLag(true) end
+		if savedConfig.RemoveAnimation and _G.setRemoveAnimation then _G.setRemoveAnimation(true) end
+		if savedConfig.Unwalk and _G.setUnwalk then _G.setUnwalk(true) end
+		if savedConfig.helperAutoGift then HelperState.autoGift = true end
+		if savedConfig.helperMoveToGift then HelperState.moveToGift = true end
+	end)
+
+	print("[ZOLRAX CODE] loaded cleanly.")
+end
+
+local __okStart, __errStart = xpcall(__zolraxStart, debug.traceback)
+if not __okStart then
+	warn("[ZOLRAX CODE] Startup error:\n" .. tostring(__errStart))
+end
